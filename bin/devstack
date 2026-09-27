@@ -535,6 +535,24 @@ wp() {
   php -d memory_limit=512M "$WP_BIN" "$@"
 }
 
+# Downloads WordPress into $1. Not `wp core download`: it unpacks the tarball with
+# PHP's PharData, which on PHP 8.5 cuts file names at 100 characters (ustar), so
+# files deep in wp-includes/php-ai-client end up misnamed and the site fatals.
+# The system tar reads the long-name headers correctly. The archive is checked
+# against wordpress.org's published SHA-1, and the result against core checksums.
+download_wordpress() {
+  local dir="$1" tmp sum
+  tmp="$(mktemp -d)"
+  curl -fsSL https://wordpress.org/latest.tar.gz -o "$tmp/wp.tar.gz" \
+    && sum="$(curl -fsSL https://wordpress.org/latest.tar.gz.sha1)" \
+    || { rm -rf "$tmp"; bad "Could not download WordPress from wordpress.org"; return 1; }
+  if [[ "$(shasum -a 1 "$tmp/wp.tar.gz" | cut -d' ' -f1)" != "$sum" ]]; then
+    rm -rf "$tmp"; bad "WordPress download does not match its published checksum"; return 1
+  fi
+  tar -xzf "$tmp/wp.tar.gz" -C "$dir" --strip-components=1
+  rm -rf "$tmp"
+}
+
 gen_password() {
   # No pipes: `tr ... | head -c N` makes head close the pipe early, SIGPIPEs tr,
   # and with `set -o pipefail` that aborts the whole script — intermittently,
@@ -619,7 +637,7 @@ cmd_new() {
 
   wordpress)
     info_step "downloading WordPress"
-    wp core download --path="$dir" --quiet
+    download_wordpress "$dir"
 
     info_step "wp-config.php"
     wp config create --path="$dir" --dbname="$db" --dbuser="$dbuser" --dbpass="$dbpass" \
@@ -636,6 +654,8 @@ PHPEOF
     wp core install --path="$dir" --url="$url" --title="$site" \
        --admin_user="$ADMIN_USER" --admin_password="$adminpass" --admin_email="$ADMIN_EMAIL" \
        --skip-email --quiet
+    wp core verify-checksums --path="$dir" --quiet \
+      || { bad "WordPress core files do not match wordpress.org's checksums"; exit 1; }
     wp option update blogdescription "Local development site" --path="$dir" --quiet 2>/dev/null || true
     wp rewrite structure '/%postname%/' --path="$dir" --quiet 2>/dev/null || true
     ;;
