@@ -8,24 +8,100 @@
  */
 declare(strict_types=1);
 
+// A warning or deprecation must never land in the middle of the page: send
+// it to the error log instead of the output.
+set_error_handler(function (int $no, string $msg, string $file, int $line): bool {
+    error_log("devstack dashboard: $msg in $file:$line");
+    return true;
+});
+
 const CACHE_TTL = 15;
+
+/** Health checks: results are kept this long, then rechecked. */
+const HEALTH_TTL = 120;
+/** A cached result older than this is not shown at all; the site is "unknown". */
+const HEALTH_STALE = 600;
+/** In flight at once. Sites share small php-fpm pools, and this page holds a worker. */
+const HEALTH_CONCURRENCY = 3;
+/** Per request, in seconds. */
+const HEALTH_TIMEOUT = 6;
+/** Total time this page may spend checking; whatever is left stays unknown. */
+const HEALTH_BUDGET = 4.0;
 
 /** Sites that are this stack's own tooling, not your projects. */
 const STACK_SITES = ['devstack', 'adminer', 'phpmyadmin', 'mailpit'];
 
-$BREW = trim(shell_exec('brew --prefix 2>/dev/null') ?: '/opt/homebrew');
+// php-fpm runs with no PATH, so `brew --prefix` cannot be found; look for it.
+$BREW = is_executable('/opt/homebrew/bin/brew') ? '/opt/homebrew'
+      : (is_executable('/usr/local/bin/brew') ? '/usr/local' : '/opt/homebrew');
+
+function home_dir(): string
+{
+    $home = getenv('HOME') ?: ($_SERVER['HOME'] ?? '');
+    if ($home === '' && function_exists('posix_getpwuid')) {
+        $home = (posix_getpwuid(posix_geteuid()) ?: [])['dir'] ?? '';
+    }
+    return rtrim((string) $home, '/');
+}
+
+/** True when the current user owns $path (always true without posix). */
+function owned_by_me(string $path): bool
+{
+    return !function_exists('posix_geteuid') || @fileowner($path) === posix_geteuid();
+}
+
+/** A private cache directory in the user's home, or null if there is none. */
+function cache_dir(): ?string
+{
+    static $dir = false;
+    if ($dir !== false) return $dir;
+    $home = home_dir();
+    $dir = null;
+    if ($home === '') return null;
+    $d = "$home/Library/Caches/brew-dev-stack";
+    if (!is_dir($d)) @mkdir($d, 0700, true);
+    if (is_dir($d) && !is_link($d) && owned_by_me($d)) {
+        @chmod($d, 0700);
+        $dir = $d;
+    }
+    return $dir;
+}
+
+function cache_read(string $name, int $ttl): ?string
+{
+    $dir = cache_dir();
+    if ($dir === null) return null;
+    $f = "$dir/$name";
+    if (!is_file($f) || is_link($f) || !owned_by_me($f)) return null;
+    if ((time() - (int) filemtime($f)) >= $ttl) return null;
+    $raw = @file_get_contents($f);
+    return $raw === false ? null : $raw;
+}
+
+/** Written to a temp file (0600) and renamed into place, so never half-written. */
+function cache_write(string $name, string $data): void
+{
+    $dir = cache_dir();
+    if ($dir === null) return;
+    $tmp = @tempnam($dir, '.tmp-');
+    if ($tmp === false) return;
+    if (dirname($tmp) !== $dir) { @unlink($tmp); return; }   // tempnam fell back to /tmp
+    @chmod($tmp, 0600);
+    if (@file_put_contents($tmp, $data) === false || !@rename($tmp, "$dir/$name")) @unlink($tmp);
+}
 
 function devstack(string $args, bool $json = true): string|array
 {
     $bin   = dirname(__DIR__) . '/bin/devstack';
-    $cache = sys_get_temp_dir() . '/devstack-web-' . md5($args) . ($json ? '.json' : '.txt');
-    if (is_file($cache) && (time() - filemtime($cache)) < CACHE_TTL) {
-        $raw = (string) file_get_contents($cache);
-    } else {
-        $raw = shell_exec(escapeshellarg($bin) . ' ' . $args . ($json ? ' --json' : '') . ' 2>/dev/null') ?: '';
-        @file_put_contents($cache, $raw);
+    $name  = 'cli-' . md5($args) . ($json ? '.json' : '.txt');
+    $raw   = cache_read($name, CACHE_TTL);
+    if ($raw === null) {
+        $raw = (string) (shell_exec(escapeshellarg($bin) . ' ' . $args . ($json ? ' --json' : '') . ' 2>/dev/null') ?: '');
+        cache_write($name, $raw);
     }
-    return $json ? (json_decode($raw, true) ?: []) : $raw;
+    if (!$json) return $raw;
+    $d = json_decode($raw, true);
+    return is_array($d) ? $d : [];
 }
 
 function command_groups(string $help): array
@@ -41,18 +117,35 @@ function command_groups(string $help): array
     return array_filter($groups);
 }
 
+/** A value from the config file, read the way the CLI's `. config` would see it. */
 function config_value(string $key): string
 {
-    $f = ($_SERVER['HOME'] ?? getenv('HOME')) . '/.config/brew-dev-stack/config';
-    if (!is_file($f)) return '';
-    foreach (file($f) as $line) {
-        if (preg_match('/^' . preg_quote($key, '/') . '="?([^"\n]*)"?/', $line, $m)) return $m[1];
+    $base = getenv('XDG_CONFIG_HOME') ?: home_dir() . '/.config';
+    $f = "$base/brew-dev-stack/config";
+    if (!is_file($f) || !is_readable($f)) return '';
+    $val = '';
+    foreach (file($f, FILE_IGNORE_NEW_LINES) ?: [] as $line) {   // last one wins, as in sh
+        if (preg_match('/^\s*(?:export\s+)?' . preg_quote($key, '/') . '=("?)([^"]*)\1\s*$/', $line, $m)) $val = $m[2];
     }
-    return '';
+    return $val;
+}
+
+/** Environment, then the config file, then the default — the CLI's order. */
+function setting(string $key, string $default): string
+{
+    return (string) (getenv($key) ?: config_value($key) ?: $default);
+}
+
+/** $url if it is an absolute http(s) URL, else null — never link anything else. */
+function safe_url(?string $url): ?string
+{
+    if ($url === null || $url === '') return null;
+    $scheme = strtolower((string) parse_url($url, PHP_URL_SCHEME));
+    return in_array($scheme, ['http', 'https'], true) && parse_url($url, PHP_URL_HOST) ? $url : null;
 }
 
 /** The public hostname of a running quick tunnel, if there is one. */
-function live_tunnel(string $brew): ?array
+function live_tunnel(string $brew, string $sitesDir): ?array
 {
     if (trim(shell_exec("pgrep -f '[c]loudflared tunnel' 2>/dev/null") ?: '') === '') return null;
 
@@ -61,7 +154,6 @@ function live_tunnel(string $brew): ?array
     $ch = curl_init('http://127.0.0.1:20241/quicktunnel');
     curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 1]);
     $body = curl_exec($ch);
-    curl_close($ch);
     if ($body && ($d = json_decode((string) $body, true)) && !empty($d['hostname'])) {
         $url = 'https://' . $d['hostname'];
     }
@@ -73,70 +165,153 @@ function live_tunnel(string $brew): ?array
     $site = null;
     $target = @file_get_contents("$brew/etc/nginx/tunnel-target.conf") ?: '';
     if (preg_match('~set \$t_root "([^"]+)"~', $target, $m) && !str_contains($m[1], '/var/empty')) {
-        $site = basename(rtrim(str_replace('/public', '', $m[1]), '/'));
+        // The root is the project or its public/ or web/ docroot.
+        $root = preg_replace('~/(public|web)$~', '', rtrim($m[1], '/'));
+        $prefix = rtrim($sitesDir, '/') . '/';
+        $site = str_starts_with($root, $prefix)
+            ? explode('/', substr($root, strlen($prefix)))[0]
+            : basename($root);
     }
     return ['site' => $site, 'url' => $url];
 }
 
-/**
- * HTTP status for every site, in parallel.
- *
- * Requests 127.0.0.1 with a Host header rather than the public name: no DNS,
- * no TLS handshake, and it exercises the same vhost. Cached separately from
- * the site list because it is the expensive part.
- */
-function site_health(array $sites): array
+/** mkcert's root CA, to verify the sites' certificates; null if it is not there. */
+function mkcert_ca(string $brew): ?string
 {
-    $cache = sys_get_temp_dir() . '/devstack-web-health.json';
-    if (is_file($cache) && (time() - filemtime($cache)) < 30) {
-        return json_decode((string) file_get_contents($cache), true) ?: [];
+    $dir = '';
+    if (is_executable("$brew/bin/mkcert")) {
+        $dir = trim((string) shell_exec('HOME=' . escapeshellarg(home_dir()) . ' '
+            . escapeshellarg("$brew/bin/mkcert") . ' -CAROOT 2>/dev/null'));
     }
+    if ($dir === '') $dir = home_dir() . '/Library/Application Support/mkcert';
+    return is_readable("$dir/rootCA.pem") ? "$dir/rootCA.pem" : null;
+}
 
-    $mh = curl_multi_init();
-    $handles = [];
+/** One GET for a site's https URL, sent to 127.0.0.1 with the real name for SNI. */
+function health_handle(string $url, ?string $ca): ?CurlHandle
+{
+    $p = parse_url($url);
+    $host = $p['host'] ?? '';
+    $scheme = strtolower($p['scheme'] ?? 'https');
+    if ($host === '' || !in_array($scheme, ['http', 'https'], true)) return null;
+    $port = (int) ($p['port'] ?? ($scheme === 'https' ? 443 : 80));
+    $ch = curl_init("$scheme://$host:$port/");
+    curl_setopt_array($ch, [
+        CURLOPT_RESOLVE        => ["$host:$port:127.0.0.1"],
+        CURLOPT_HTTPGET        => true,
+        CURLOPT_TIMEOUT        => HEALTH_TIMEOUT,
+        CURLOPT_CONNECTTIMEOUT => 2,
+        CURLOPT_FOLLOWLOCATION => false,
+        CURLOPT_WRITEFUNCTION  => fn($ch, string $data): int => strlen($data),   // body unused
+        CURLOPT_SSL_VERIFYPEER => $ca !== null,
+        CURLOPT_SSL_VERIFYHOST => $ca !== null ? 2 : 0,
+        CURLOPT_USERAGENT      => 'devstack-dashboard',
+    ]);
+    if ($ca !== null) curl_setopt($ch, CURLOPT_CAINFO, $ca);
+    return $ch;
+}
+
+function health_result(CurlHandle $ch, int $errno, string $tld): array
+{
+    if ($errno === CURLE_OPERATION_TIMEDOUT) return ['state' => 'slow'];
+    if (in_array($errno, [35, 51, 58, 60], true)) return ['state' => 'tls', 'error' => curl_strerror($errno)];
+    if ($errno !== CURLE_OK) return ['state' => 'down', 'error' => curl_strerror($errno)];
+    $code  = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+    $rhost = strtolower((string) parse_url((string) curl_getinfo($ch, CURLINFO_REDIRECT_URL), PHP_URL_HOST));
+    // An imported production database often sends every request to the live site.
+    if ($rhost !== '' && $rhost !== $tld && !str_ends_with($rhost, ".$tld")) {
+        return ['state' => 'away', 'code' => $code, 'host' => $rhost];
+    }
+    return ['state' => 'http', 'code' => $code];
+}
+
+/**
+ * HTTP status for each site, a few at a time.
+ *
+ * All sites share a handful of php-fpm workers (and this page holds one), so
+ * checks run HEALTH_CONCURRENCY at a time within HEALTH_BUDGET seconds. Each
+ * result is cached for HEALTH_TTL; the oldest are rechecked first, so a site
+ * left unchecked on one load is checked on the next. A site with no recent
+ * result is reported as unknown (null), never as down.
+ */
+function site_health(array $sites, string $tld, string $brew): array
+{
+    $cached = json_decode((string) cache_read('health.json', PHP_INT_MAX), true);
+    $cached = is_array($cached) ? $cached : [];
+    $now = time();
+
+    $byName = []; $queue = [];
     foreach ($sites as $s) {
-        $host = parse_url($s['url'], PHP_URL_HOST);
-        if (!$host) continue;
-        $ch = curl_init('http://127.0.0.1/');
-        curl_setopt_array($ch, [
-            CURLOPT_HTTPHEADER     => ["Host: $host"],
-            CURLOPT_NOBODY         => true,
-            CURLOPT_TIMEOUT        => 2,
-            CURLOPT_CONNECTTIMEOUT => 2,
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_FOLLOWLOCATION => false,
-        ]);
-        curl_multi_add_handle($mh, $ch);
-        $handles[$s['name']] = $ch;
+        $byName[$s['name']] = $s;
+        $at = (int) ($cached[$s['name']]['at'] ?? 0);
+        // A slow site is rechecked rarely: abandoning a check does not stop
+        // the PHP request it started, which keeps holding a php-fpm worker.
+        $ttl = ($cached[$s['name']]['state'] ?? '') === 'slow' ? HEALTH_STALE : HEALTH_TTL;
+        if ($now - $at >= $ttl) $queue[$s['name']] = $at;
     }
+    asort($queue);                                  // never checked, then oldest
+    $pending = array_map('strval', array_keys($queue));
 
-    do {
-        curl_multi_exec($mh, $running);
-        curl_multi_select($mh, 0.1);
-    } while ($running > 0);
+    if ($pending) {
+        $ca = mkcert_ca($brew);
+        $mh = curl_multi_init();
+        $active = [];
+        $start = microtime(true);
+        while (($pending || $active) && microtime(true) - $start < HEALTH_BUDGET) {
+            while ($pending && count($active) < HEALTH_CONCURRENCY) {
+                $name = array_shift($pending);
+                $ch = health_handle((string) $byName[$name]['url'], $ca);
+                if ($ch === null) continue;
+                curl_multi_add_handle($mh, $ch);
+                $active[spl_object_id($ch)] = [$name, $ch];
+            }
+            curl_multi_exec($mh, $running);
+            while ($info = curl_multi_info_read($mh)) {
+                $id = spl_object_id($info['handle']);
+                if (!isset($active[$id])) continue;
+                [$name, $ch] = $active[$id];
+                $cached[$name] = health_result($ch, (int) $info['result'], $tld) + ['at' => time()];
+                curl_multi_remove_handle($mh, $ch);
+                unset($active[$id]);
+            }
+            if ($active) curl_multi_select($mh, 0.2);
+        }
+        // Out of budget: still waiting means no answer in that time. Record
+        // it, so the site moves to the back of the queue — otherwise slow
+        // sites sort first ("never checked") on every load, use up the whole
+        // budget, and nothing else ever gets checked.
+        foreach ($active as [$name, $ch]) {
+            $cached[$name] = ['state' => 'slow', 'after' => (int) round(microtime(true) - $start), 'at' => time()];
+            curl_multi_remove_handle($mh, $ch);
+        }
+        curl_multi_close($mh);
+        cache_write('health.json', (string) json_encode(array_intersect_key($cached, $byName)));
+    }
 
     $out = [];
-    foreach ($handles as $name => $ch) {
-        $out[$name] = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_multi_remove_handle($mh, $ch);
-        curl_close($ch);
+    foreach ($byName as $name => $s) {
+        $r = $cached[$name] ?? null;
+        $out[$name] = is_array($r) && $now - (int) ($r['at'] ?? 0) < HEALTH_STALE ? $r : null;
     }
-    curl_multi_close($mh);
-
-    @file_put_contents($cache, json_encode($out));
     return $out;
 }
 
-/** A site is "fine" on any 2xx or 3xx; a redirect to a login page is normal. */
-function health_label(int $code): array
+/** [css class, label, tooltip]. Any 2xx or 3xx is fine; a redirect to a login page is normal. */
+function health_label(?array $r): array
 {
+    $code = (int) ($r['code'] ?? 0);
     return match (true) {
-        $code === 0                     => ['down', 'down'],
-        $code >= 200 && $code < 400     => ['ok',   (string) $code],
+        $r === null                     => ['unk',  'unknown', 'Not checked yet — reload in a few seconds'],
+        $r['state'] === 'slow'          => ['warn', 'no answer in ' . (int) ($r['after'] ?? HEALTH_TIMEOUT) . 's', 'Slow, or busy — not necessarily down; rechecked every ' . (HEALTH_STALE / 60) . ' minutes'],
+        $r['state'] === 'tls'           => ['bad',  'TLS error', (string) ($r['error'] ?? '')],
+        $r['state'] === 'down'          => ['down', 'down', (string) ($r['error'] ?? '')],
+        $r['state'] === 'away'          => ['warn', 'redirects to ' . ($r['host'] ?? '?'),
+                                            'Answers ' . $code . ' and sends visitors off this machine — often a production database with the live URL'],
+        $code >= 200 && $code < 400     => ['ok',   (string) $code, ''],
         // Deliberately protected, not broken — do not raise these as faults.
-        $code === 401 || $code === 403  => ['prot', (string) $code],
-        $code >= 400 && $code < 500     => ['warn', (string) $code],
-        default                         => ['bad',  (string) $code],
+        $code === 401 || $code === 403  => ['prot', (string) $code, ''],
+        $code >= 400 && $code < 500     => ['warn', (string) $code, ''],
+        default                         => ['bad',  (string) $code, ''],
     };
 }
 
@@ -159,7 +334,6 @@ function mail_count(): ?int
     $ch = curl_init('http://127.0.0.1:8025/api/v1/messages?limit=1');
     curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 1]);
     $body = curl_exec($ch);
-    curl_close($ch);
     if (!$body) return null;
     $d = json_decode((string) $body, true);
     return isset($d['total']) ? (int) $d['total'] : null;
@@ -202,7 +376,7 @@ function services(string $brew): array
 }
 
 /** PHP errors in the last 24h, counted per site from the paths in the log. */
-function site_errors(string $brew): array
+function site_errors(string $brew, string $sitesDir): array
 {
     $f = "$brew/var/log/php-error.log";
     if (!is_file($f)) return [];
@@ -219,7 +393,7 @@ function site_errors(string $brew): array
         if (!preg_match('~^PHP (Warning|Fatal error|Parse error|Recoverable error):~', $m[2])) continue;
         $ts = strtotime(str_replace('-', ' ', $m[1]));
         if ($ts === false || $ts < $cut) continue;
-        if (preg_match('~/sites/([^/\s]+)/~', $m[2], $sm)) {
+        if (preg_match('~' . preg_quote(rtrim($sitesDir, '/') . '/', '~') . '([^/\s]+)/~', $m[2], $sm)) {
             $out[$sm[1]] = ($out[$sm[1]] ?? 0) + 1;
         }
     }
@@ -252,41 +426,55 @@ function ago(int $ts): string
 
 function e(?string $v): string { return htmlspecialchars((string) $v, ENT_QUOTES); }
 
-$tld    = getenv('TLD') ?: 'test';
+$HOME     = home_dir();
+$tld      = setting('TLD', 'test');
+$sitesDir = rtrim(setting('SITES_DIR', "$HOME/sites"), '/');
+$cfgFile  = (getenv('XDG_CONFIG_HOME') ?: "$HOME/.config") . '/brew-dev-stack/config';
+/** Shown with ~ for the home directory. */
+$tilde    = fn(string $p): string => $HOME !== '' && str_starts_with($p, "$HOME/") ? '~' . substr($p, strlen($HOME)) : $p;
 $all    = devstack('list');
 $checks = devstack('doctor');
 $groups = command_groups((string) devstack('help', false));
-$tunnel = live_tunnel($BREW);
+$tunnel = live_tunnel($BREW, $sitesDir);
 
 // Your projects — not this stack's own tooling, and not directories with
 // nothing servable in them.
 $sites = array_values(array_filter(
     $all,
-    fn($s) => $s['type'] !== '-' && $s['url'] !== '' && !in_array($s['name'], STACK_SITES, true)
+    fn($s) => is_array($s) && isset($s['name']) && ($s['type'] ?? '-') !== '-' && ($s['url'] ?? '') !== ''
+        && !in_array($s['name'], STACK_SITES, true)
 ));
-usort($sites, fn($a, $b) => $b['modified'] <=> $a['modified']);
-$problems = array_values(array_filter($checks, fn($c) => $c['status'] !== 'pass'));
+usort($sites, fn($a, $b) => ($b['modified'] ?? 0) <=> ($a['modified'] ?? 0));
+$problems = array_values(array_filter($checks, fn($c) => ($c['status'] ?? 'pass') !== 'pass'));
 
-$health   = site_health($sites);
+$health   = site_health($sites, $tld, $BREW);
 $phpvers  = php_versions($BREW);
+// What nginx actually serves, then what the config asks for.
+$defaultPhp = $phpvers['default'] ?? setting('PHP_VERSION', '8.3');
 $services = services($BREW);
 $logs = [
     'php'    => ['PHP errors',   "$BREW/var/log/php-error.log"],
     'nginx'  => ['nginx errors', "$BREW/var/log/nginx/$tld-error.log"],
     'access' => ['nginx access', "$BREW/var/log/nginx/$tld-access.log"],
-    'fpm'    => ['php-fpm',      "$BREW/var/log/php-fpm-" . ($phpvers['default'] ?? '8.3') . ".log"],
+    'fpm'    => ['php-fpm',      "$BREW/var/log/php-fpm-" . $defaultPhp . ".log"],
 ];
 $logKey  = isset($_GET['log']) && isset($logs[$_GET['log']]) ? $_GET['log'] : 'php';
 $logRows = log_tail($logs[$logKey][1]);
-$siteErrs = site_errors($BREW);
+$siteErrs = site_errors($BREW, $sitesDir);
 $mail     = mail_count();
 $wk       = workers();
-// A fault is no response or a server error. 401/403 are protection and 404
-// is often deliberate for an API root, so neither raises an alarm.
-$broken   = array_values(array_filter($sites, function ($s) use ($health) {
-    $c = $health[$s['name']] ?? 0;
-    return $c === 0 || $c >= 500;
-}));
+// A fault is no connection, a TLS failure or a server error. 401/403 are
+// protection and 404 is often deliberate for an API root, so neither raises
+// an alarm. A slow site or one that redirects off this machine is a warning;
+// a site not checked yet is neither.
+$broken = $slow = [];
+$unknown = 0;
+foreach ($sites as $s) {
+    $r = $health[$s['name']] ?? null;
+    if ($r === null) { $unknown++; continue; }
+    if (in_array($r['state'], ['down', 'tls'], true) || ($r['state'] === 'http' && (int) $r['code'] >= 500)) $broken[] = $s;
+    elseif (in_array($r['state'], ['slow', 'away'], true)) $slow[] = $s;
+}
 
 $name  = trim(explode(' ', config_value('ADMIN_NAME'))[0] ?? '');
 $hour  = (int) date('G');
@@ -311,10 +499,12 @@ $layers = [
 ];
 
 $notes = [
-    ['Every directory under ~/sites is served',
-     "<code>.$tld</code> resolves to 127.0.0.1 and one nginx vhost maps the hostname to the folder. A project with a <code>public/</code> directory serves from it automatically, so Laravel and WordPress both work with no per-site config. Add a folder, run <code>devstack reload</code>."],
+    ['Every directory under ' . $tilde($sitesDir) . ' is served',
+     '<code>.' . e($tld) . '</code> resolves to 127.0.0.1 and one nginx vhost maps the hostname to the folder. The docroot is detected, not configured: <code>public/</code> when it holds an <code>index.php</code> or <code>index.html</code>, else <code>web/</code> when it holds an <code>index.php</code>, else the folder itself — so Laravel, Symfony, Bedrock and plain WordPress all work with no per-site config. Add a folder, run <code>devstack reload</code>.'],
+    ['Health checks are gentle',
+     'Every site shares a few php-fpm workers, so the Sites tab checks them ' . HEALTH_CONCURRENCY . ' at a time over https, oldest result first, for at most ' . (int) HEALTH_BUDGET . ' seconds per page load, and keeps each result for ' . HEALTH_TTL . ' seconds. A site with no answer in ' . HEALTH_TIMEOUT . ' seconds is shown as slow, one not reached yet as unknown — neither as down. A site that redirects outside <code>.' . e($tld) . '</code>, usually after importing a production database, is flagged.'],
     ['Certificates name every site',
-     "A <code>*.$tld</code> wildcard is rejected by OpenSSL and Apple's TLS stack — the same rule that blocks <code>*.com</code>. <code>openssl s_client</code> shows such a cert happily, then every browser refuses it. So each site gets its own SAN, which is why adding one needs a reload."],
+     'A <code>*.' . e($tld) . '</code> wildcard' . " is rejected by OpenSSL and Apple's TLS stack — the same rule that blocks <code>*.com</code>. <code>openssl s_client</code> shows such a cert happily, then every browser refuses it. So each site gets its own SAN, which is why adding one needs a reload."],
     ['Nothing listens beyond localhost',
      'nginx, MySQL, Postgres, Redis and Mailpit all bind to 127.0.0.1. Local sites often run with no credentials, and binding to <code>*</code> would expose them to anyone on the same network.'],
     ['Mail never leaves the machine',
@@ -401,6 +591,7 @@ table.arch td:last-child{color:var(--faint);font-family:ui-monospace,Menlo,monos
 .st.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 40%,var(--line))}
 .st.bad,.st.down{color:var(--fail);border-color:color-mix(in srgb,var(--fail) 40%,var(--line))}
 .st.prot{color:var(--dim)}
+.st.unk{color:var(--faint);border-style:dashed}
 .lognav{display:flex;gap:7px;margin-bottom:10px;flex-wrap:wrap}
 .logbtn{font-size:12.5px;padding:5px 12px;border:1px solid var(--line);border-radius:20px;
   color:var(--dim);text-decoration:none;background:var(--panel)}
@@ -452,26 +643,28 @@ table.arch td:last-child{color:var(--faint);font-family:ui-monospace,Menlo,monos
       </div>
     <?php endforeach; ?>
 
-    <?php if ($broken): ?>
-      <div class="alert fail">
-        <b><?= count($broken) ?> site<?= count($broken) === 1 ? '' : 's' ?> not responding properly</b>
-        <span><?php foreach ($broken as $b): [$cls, $lbl] = health_label($health[$b['name']] ?? 0); ?>
-          <a href="<?= e($b['url']) ?>"><?= e($b['name']) ?></a> <?= e($lbl) ?><?= $b === end($broken) ? '' : ' · ' ?>
+    <?php foreach ([['fail', $broken, 'not responding properly'], ['warn', $slow, 'slow or sending visitors elsewhere']] as [$acls, $list, $what]):
+      if (!$list) continue; ?>
+      <div class="alert <?= $acls ?>">
+        <b><?= count($list) ?> site<?= count($list) === 1 ? '' : 's' ?> <?= $what ?></b>
+        <span><?php foreach ($list as $i => $b): [, $lbl, $tip] = health_label($health[$b['name']] ?? null); $href = safe_url($b['url']); ?>
+          <?php if ($href): ?><a href="<?= e($href) ?>" title="<?= e($tip) ?>"><?= e($b['name']) ?></a><?php else: ?><?= e($b['name']) ?><?php endif; ?> <?= e($lbl) ?><?= $i === array_key_last($list) ? '' : ' · ' ?>
         <?php endforeach; ?></span>
       </div>
-    <?php endif; ?>
+    <?php endforeach; ?>
 
     <?php if ($tunnel !== null): ?>
       <div class="alert warn">
         <b>A public tunnel is open<?= $tunnel['site'] ? ' — ' . e($tunnel['site']) : '' ?></b>
-        <?php if ($tunnel['url']): ?><a class="turl" href="<?= e($tunnel['url']) ?>"><?= e($tunnel['url']) ?></a><?php endif; ?>
+        <?php if ($turl = safe_url($tunnel['url'])): ?><a class="turl" href="<?= e($turl) ?>"><?= e($turl) ?></a>
+        <?php elseif ($tunnel['url']): ?><code><?= e($tunnel['url']) ?></code><?php endif; ?>
         <span>Reachable by anyone with the address. ctrl-c in the terminal running <code>devstack tunnel</code> closes it.</span>
       </div>
     <?php endif; ?>
 
     <div class="tools">
       <?php foreach ($tools as [$n, $u, $note, $up]): ?>
-        <a class="tool <?= $up ? '' : 'off' ?>" href="<?= e($u) ?>"><b><?= e($n) ?></b><span><?= $up ? e($note) : 'not installed' ?></span></a>
+        <a class="tool <?= $up && safe_url($u) ? '' : 'off' ?>" href="<?= e(safe_url($u) ?? '#') ?>"><b><?= e($n) ?></b><span><?= $up ? e($note) : 'not installed' ?></span></a>
       <?php endforeach; ?>
     </div>
 
@@ -491,10 +684,12 @@ table.arch td:last-child{color:var(--faint);font-family:ui-monospace,Menlo,monos
     <input type="search" id="q" placeholder="Search <?= count($sites) ?> sites…" autocomplete="off">
     <div class="card" id="list">
       <?php foreach ($sites as $s):
-        [$cls, $lbl] = health_label($health[$s['name']] ?? 0);
-        $pv = $phpvers[$s['name']] ?? null; ?>
-        <a class="row" href="<?= e($s['url']) ?>">
-          <span class="st <?= $cls ?>"><?= e($lbl) ?></span>
+        [$cls, $lbl, $tip] = health_label($health[$s['name']] ?? null);
+        $pv = $phpvers[$s['name']] ?? null;
+        $href = safe_url($s['url']);
+        $tag = $href ? 'a' : 'div'; ?>
+        <<?= $tag ?> class="row"<?= $href ? ' href="' . e($href) . '"' : '' ?>>
+          <span class="st <?= $cls ?>"<?= $tip !== '' ? ' title="' . e($tip) . '"' : '' ?>><?= e($lbl) ?></span>
           <span class="nm"><?= e($s['name']) ?></span>
           <?php if (!empty($siteErrs[$s['name']])): ?>
             <span class="st bad"><?= $siteErrs[$s['name']] ?> error<?= $siteErrs[$s['name']] === 1 ? '' : 's' ?></span>
@@ -502,10 +697,14 @@ table.arch td:last-child{color:var(--faint);font-family:ui-monospace,Menlo,monos
           <?php if ($pv): ?><span class="pill">php <?= e($pv) ?></span><?php endif; ?>
           <?php foreach ($wk[$s['name']] ?? [] as $w): ?><span class="pill"><?= e($w) ?></span><?php endforeach; ?>
           <span class="ty"><?= e($s['type']) ?></span>
-          <span class="tm"><?= ago((int) $s['modified']) ?></span>
-        </a>
+          <span class="tm"><?= ago((int) ($s['modified'] ?? 0)) ?></span>
+        </<?= $tag ?>>
       <?php endforeach; ?>
     </div>
+    <?php if ($unknown): ?>
+      <p class="loghint"><?= $unknown ?> site<?= $unknown === 1 ? '' : 's' ?> not checked yet — checks run <?= HEALTH_CONCURRENCY ?> at a time
+        so they do not crowd out php-fpm; reload to check more.</p>
+    <?php endif; ?>
   </section>
 
   <section class="pane" id="commands">
@@ -517,11 +716,11 @@ table.arch td:last-child{color:var(--faint);font-family:ui-monospace,Menlo,monos
 
     <h3 class="sub">Current defaults</h3>
     <div class="card" style="margin-top:0;margin-bottom:16px">
-      <div class="cmd" style="padding-top:10px"><code>SITES_DIR</code><span><?= e(config_value('SITES_DIR') ?: (getenv('HOME') . '/sites')) ?></span></div>
+      <div class="cmd" style="padding-top:10px"><code>SITES_DIR</code><span><?= e($tilde($sitesDir)) ?></span></div>
       <div class="cmd"><code>TLD</code><span>.<?= e($tld) ?></span></div>
-      <div class="cmd"><code>PHP</code><span><?= e($phpvers['default'] ?? '8.3') ?> (per-site pins override)</span></div>
+      <div class="cmd"><code>PHP</code><span><?= e($defaultPhp) ?> (per-site pins override)</span></div>
       <div class="cmd"><code>--type</code><span>wordpress, when not given to <code>new</code></span></div>
-      <div class="cmd" style="padding-bottom:10px"><code>config</code><span>~/.config/brew-dev-stack/config — environment variables override</span></div>
+      <div class="cmd" style="padding-bottom:10px"><code>config</code><span><?= e($tilde($cfgFile)) ?> — environment variables override</span></div>
     </div>
 
     <h3 class="sub">Commands</h3>

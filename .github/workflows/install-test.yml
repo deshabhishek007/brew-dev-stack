@@ -1,10 +1,23 @@
 name: fresh-install
 
 # A real first-run test: a clean macOS machine, nothing configured.
-# Expensive and slow, so it runs on pull requests and on demand, not every push.
+# Expensive and slow, so on push it runs only when the installer or what it
+# installs changed; always on pull requests and on demand.
 on:
+  push:
+    branches: [main, master]
+    paths:
+      - install.sh
+      - uninstall.sh
+      - 'bin/**'
+      - 'config/**'
+      - 'web/**'
+      - .github/workflows/install-test.yml
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   install:
@@ -15,7 +28,7 @@ jobs:
       PHP_VERSION: '8.3'
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # The runner context is not available in workflow- or job-level env —
       # referencing it there makes the whole workflow file invalid, and GitHub
@@ -62,6 +75,18 @@ jobs:
       - name: Doctor
         run: bin/devstack doctor
 
+      # bin/devstack's `#!/usr/bin/env bash` finds Homebrew's bash 5 on the
+      # runner; users get macOS's /bin/bash 3.2. Run under 3.2 explicitly,
+      # before any site exists (empty arrays under set -u crash 3.2) and after.
+      - name: Stock /bin/bash 3.2, no sites yet
+        run: |
+          /bin/bash -c '[ "${BASH_VERSINFO[0]}" = 3 ]'
+          out=$(/bin/bash bin/devstack doctor --json)
+          printf '%s' "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(f"ok: doctor --json, {len(d)} checks")'
+          out=$(/bin/bash bin/devstack list --json)
+          printf '%s' "$out" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert isinstance(d, list), d; print(f"ok: list --json, {len(d)} entries")'
+          /bin/bash bin/devstack status
+
       - name: Configure and create one site of each type
         run: |
           printf 'CI User\nci@example.com\nciadmin\n' | bin/devstack config
@@ -86,6 +111,37 @@ jobs:
             && echo "ok: WordPress served" || { echo "FAIL: not WordPress"; fail=1; }
           exit $fail
 
+      - name: Stock /bin/bash 3.2, with sites
+        run: |
+          out=$(/bin/bash bin/devstack list --json)
+          printf '%s' "$out" | python3 -c 'import json,sys; names={s["name"] for s in json.load(sys.stdin)}; assert {"wp-site","plain-site"} <= names, names; print("ok: list --json", sorted(names))'
+          /bin/bash bin/devstack status
+          /bin/bash bin/devstack doctor --json >/dev/null
+
+      - name: Second install is idempotent
+        run: |
+          cfg="${XDG_CONFIG_HOME:-$HOME/.config}/brew-dev-stack/config"
+          etc="$(brew --prefix)/etc"
+          layout() { grep -E '^(SITES_DIR|TLD|PHP_VERSION)=' "$cfg"; }
+          baks() { find "$etc" -name '*.bak-*' | wc -l | tr -d ' '; }
+          before=$(layout); baks_before=$(baks)
+          ./install.sh
+          after=$(layout); baks_after=$(baks)
+          fail=0
+          if [ "$before" = "$after" ]; then echo "ok: config layout unchanged"; else
+            echo "FAIL: config layout changed:"; diff <(echo "$before") <(echo "$after") || true; fail=1; fi
+          if [ "$baks_after" -le "$baks_before" ]; then echo "ok: no new backups ($baks_after)"; else
+            echo "FAIL: second run made backups ($baks_before -> $baks_after):"
+            find "$etc" -name '*.bak-*' -newer "$cfg" | sed 's/^/    /'; fail=1; fi
+          sudo nginx -t || fail=1
+          sudo nginx -s reload
+          for s in wp-site plain-site; do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 "http://$s.$TLD/" || echo 000)
+            echo "$s -> $code"
+            [ "$code" = "200" ] || fail=1
+          done
+          exit $fail
+
       - name: list and rm
         run: |
           bin/devstack list
@@ -98,7 +154,8 @@ jobs:
           bin/devstack new pg-site --type=plain --db=pgsql
           psql -h 127.0.0.1 -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='dev_pg_site'" | grep -q 1 \
             && echo "ok: database in postgres" || { echo "FAIL: no pg database"; exit 1; }
-          bin/devstack creds pg-site | grep -q 'pgsql' && echo "ok: creds report pgsql"
+          bin/devstack creds pg-site | grep -q 'pgsql' \
+            && echo "ok: creds report pgsql" || { echo "FAIL: creds do not report pgsql"; exit 1; }
           code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 -H "Host: pg-site.$TLD" http://127.0.0.1/)
           [ "$code" = "200" ] && echo "ok: serves ($code)" || { echo "FAIL: $code"; exit 1; }
           printf 'pg-site\n' | bin/devstack rm pg-site
@@ -136,13 +193,24 @@ jobs:
           for f in "$(brew --prefix)/bin/devstack" \
                    "$(brew --prefix)/etc/nginx/servers/local-dev.conf" \
                    "$(brew --prefix)/etc/nginx/php-versions.map" \
+                   "$(brew --prefix)/etc/dnsmasq.d/$TLD-tld.conf" \
+                   "$(brew --prefix)/etc/phpmyadmin.config.inc.php" \
+                   "$HOME/.config/brew-dev-stack/config" \
                    "/etc/resolver/$TLD"; do
             [ -e "$f" ] && { echo "FAIL: left behind: $f"; fail=1; }
           done
+          # The files it replaced must be the originals again, not the stack's.
+          if grep -q 'Generated by brew-dev-stack' "$(brew --prefix)/etc/nginx/nginx.conf" 2>/dev/null; then
+            echo "FAIL: nginx.conf is still the stack's, not restored"; fail=1
+          else echo "ok: nginx.conf restored"; fi
+          if grep -q 'added by brew-dev-stack' "$(brew --prefix)/etc/dnsmasq.conf" 2>/dev/null; then
+            echo "FAIL: dnsmasq.conf still has the stack's conf-dir line"; fail=1
+          else echo "ok: dnsmasq.conf conf-dir line removed"; fi
           grep -rl 'mailpit sendmail' "$(brew --prefix)"/etc/php/*/conf.d/ 2>/dev/null \
             && { echo "FAIL: mail still routed to a removed mailpit"; fail=1; }
           grep -q '/usr/bin/true' "$(brew --prefix)"/etc/php/*/conf.d/zz-mailpit.ini \
-            && echo "ok: mail() discards rather than delivering after uninstall"
+            && echo "ok: mail() discards rather than delivering after uninstall" \
+            || { echo "FAIL: zz-mailpit.ini does not point mail() at /usr/bin/true"; fail=1; }
           [ "$fail" = 0 ] && echo "ok: uninstall left nothing behind"
           exit $fail
 

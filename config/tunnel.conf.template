@@ -21,6 +21,13 @@ server {
     access_log {{BREW}}/var/log/nginx/tunnel-access.log;
     error_log  {{BREW}}/var/log/nginx/tunnel-error.log;
 
+    # Every request arrives from cloudflared on 127.0.0.1. Without this, the
+    # app sees every visitor as localhost — login rate limiters treat the
+    # whole internet as one trusted client. Cloudflare puts the real address
+    # in CF-Connecting-IP, and only cloudflared (local) can reach this block.
+    set_real_ip_from 127.0.0.1;
+    real_ip_header   CF-Connecting-IP;
+
     # Rewrite the local hostname out of the response body.
     #
     # WordPress stores absolute URLs inside post content, and Laravel does the
@@ -35,10 +42,12 @@ server {
     sub_filter_types text/css text/xml application/javascript application/json;
     include {{BREW}}/etc/nginx/tunnel-subs.conf;
 
-    # sub_filter cannot rewrite a compressed body, and it must not claim a
-    # length it is about to change.
-    proxy_set_header Accept-Encoding "";
-    fastcgi_param HTTP_ACCEPT_ENCODING "";
+    # A tunnel publishes the whole docroot. Refuse what a local site keeps
+    # lying around but should never be public: WordPress's debug.log (`new`
+    # turns it on), database dumps, backups and archives, editor leftovers.
+    location ~* (\.(log|sql|sql\.gz|sqlite|bak|old|orig|save|swp|zip|tar|tgz|gz|7z)$|/wp-content/(updraft|ai1wm-backups|backups?)/) {
+        return 404;
+    }
 
     location / { try_files $uri $uri/ /index.php?$query_string; }
 
@@ -50,6 +59,15 @@ server {
         include fastcgi_params;
         fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
         fastcgi_param PATH_INFO       $fastcgi_path_info;
+        # sub_filter cannot rewrite a compressed body. Set here, not at server
+        # level: a location with its own fastcgi_param lines inherits none.
+        fastcgi_param HTTP_ACCEPT_ENCODING "";
+        # The PHP side of the hostname rewrite: JSON-escaped URLs and
+        # Location headers on the way out, and the public hostname mapped back
+        # to the local one in everything the browser submits — so saving a
+        # settings page through the tunnel never stores the temporary address.
+        fastcgi_param PHP_VALUE "auto_prepend_file={{REPO}}/config/tunnel-prepend.php";
+        fastcgi_param DEVSTACK_LOCAL_HOST $t_local;
         # Cloudflare terminates TLS at the edge and forwards plain HTTP here.
         # Without this the app thinks the request is insecure and emits http://
         # asset URLs onto an https page, which browsers block as mixed content.

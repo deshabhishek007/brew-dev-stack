@@ -130,18 +130,24 @@ flags. Fix with `brew services stop mailpit && bin/devstack install mailpit`.
 **2. Is PHP routed to it — in the right PHP?**
 
 ```bash
-php -i | grep sendmail_path                       # the CLI
+devstack doctor                                   # checks every PHP that serves a site, and the CLI
+$(brew --prefix)/opt/php@8.3/bin/php -i | grep sendmail_path   # one version by hand
 ```
 
-The CLI and php-fpm read the same `php.ini`, but **php-fpm only picks up a change when
-it restarts**. If the CLI shows Mailpit and your site still does not, that is the cause:
+**The `php` on your PATH is often not the PHP serving your sites.** Installing or
+upgrading `composer` or `wp-cli` makes Homebrew link its newest `php` formula, so the
+CLI can be 8.6 while php-fpm serves 8.3 — and each version reads its own
+`$(brew --prefix)/etc/php/<version>/conf.d`. A version Homebrew added after install has
+none of the stack's settings, so `wp` commands under it send real mail:
 
 ```bash
-brew services restart php@8.3
+devstack php sync          # the stack's settings into every installed version
+devstack php 8.3           # relink the CLI to the version serving sites
 ```
 
-To check what php-fpm actually has, put `<?php echo ini_get('sendmail_path');` in a site
-and load it in a browser. Do not trust the CLI as a proxy for it.
+php-fpm only picks up a change when it restarts (`sync` restarts the versions in use).
+To check what php-fpm itself has, put `<?php echo ini_get('sendmail_path');` in a site
+and load it in a browser.
 
 **3. Is the application bypassing `mail()` altogether?**
 
@@ -171,15 +177,28 @@ curl -s 'http://127.0.0.1:8025/api/v1/messages?limit=1' | head -c 200
 ## If you remove Mailpit, mail escapes again
 
 Deleting the ini file or stopping Mailpit returns PHP to the system MTA, which attempts
-real delivery. If you uninstall it, either remove the sites that send mail or set
-`sendmail_path` to something inert:
+real delivery. `uninstall.sh` therefore rewrites every version's `zz-mailpit.ini` to
+discard mail instead of deleting it. If you remove Mailpit by hand, do the same:
 
 ```bash
-# $(brew --prefix)/etc/php/<version>/conf.d/zz-mailpit.ini
+# $(brew --prefix)/etc/php/<version>/conf.d/zz-mailpit.ini — in every version
 sendmail_path = "/usr/bin/true"
 ```
 
 Silently discarding mail is safer locally than silently sending it.
+
+## Certificate generation fails with "keytool"
+
+`mkcert` checks the Java trust store whenever `JAVA_HOME` is set, and stops with
+`failed to execute "keytool -list"` when that JDK has no keystore. `site-cert-regen`
+runs mkcert with `JAVA_HOME` unset, since issuing a certificate needs no trust store;
+if you call mkcert yourself, do the same: `env -u JAVA_HOME mkcert …`.
+
+## A site under ~/Documents, ~/Desktop or ~/Downloads returns 403 or "File not found"
+
+macOS privacy protection (TCC) blocks background services from reading those folders
+unless they are granted Full Disk Access. nginx and php-fpm are such services. Keep
+`SITES_DIR` and the repository outside them — `~/sites` and `~/code` are fine.
 
 ## Measuring memory correctly
 

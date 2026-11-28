@@ -5,36 +5,77 @@ on:
     branches: [main, master]
   pull_request:
 
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
   shell:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Syntax check every script
+      # Selected by extension or shebang (see the script), so new scripts are
+      # covered without editing this file.
+      - name: Find shell scripts and PHP files
+        id: files
         run: |
-          for f in install.sh uninstall.sh bin/*; do
-            [ -f "$f" ] || continue
-            bash -n "$f" && echo "ok   $f"
-          done
+          shell=$(bash .github/scripts/list-files.sh shell | tr '\n' ' ')
+          php=$(bash .github/scripts/list-files.sh php | tr '\n' ' ')
+          [ -n "$shell" ] || { echo "FAIL: found no shell scripts"; exit 1; }
+          echo "shell: $shell"; echo "php:   $php"
+          echo "shell=$shell" >> "$GITHUB_OUTPUT"
+          echo "php=$php" >> "$GITHUB_OUTPUT"
 
-      - name: ShellCheck
-        uses: ludeeus/action-shellcheck@master
-        with:
-          scandir: '.'
-          additional_files: 'bin/devstack bin/site-cert-regen'
-          severity: warning
-
-      - name: Templates have no unreplaced placeholders after rendering
+      - name: Syntax check every shell script
+        env:
+          FILES: ${{ steps.files.outputs.shell }}
         run: |
           fail=0
+          for f in $FILES; do
+            if bash -n "$f"; then echo "ok   $f"; else echo "FAIL $f"; fail=1; fi
+          done
+          exit $fail
+
+      - name: Syntax check every PHP file
+        env:
+          FILES: ${{ steps.files.outputs.php }}
+        run: |
+          php --version | head -1
+          fail=0
+          for f in $FILES; do
+            if php -l "$f" >/dev/null; then echo "ok   $f"; else echo "FAIL $f"; fail=1; fi
+          done
+          exit $fail
+
+      - name: ShellCheck
+        uses: ludeeus/action-shellcheck@00cae500b08a931fb5698e11e79bfbd38e612a38 # 2.0.0
+        with:
+          scandir: '.'
+          additional_files: ${{ steps.files.outputs.shell }}
+          severity: warning
+
+      - name: Templates use only known placeholders, and all get replaced
+        run: |
+          # Keep in sync with the placeholders install.sh / devstack substitute.
+          known='BREW SITES TLD USER GROUP PHPSHORT SECRET REPO'
+          fail=0
           for t in config/*.template; do
+            for p in $(grep -o '{{[A-Za-z0-9_]*}}' "$t" | sort -u | tr -d '{}'); do
+              case " $known " in
+                *" $p "*) ;;
+                *) echo "FAIL $t: unknown placeholder {{$p}}"; fail=1 ;;
+              esac
+            done
             out=$(sed -e 's|{{BREW}}|/opt/homebrew|g' -e 's|{{SITES}}|/home/u/sites|g' \
                       -e 's|{{TLD}}|test|g'  -e 's|{{USER}}|u|g' \
                       -e 's|{{GROUP}}|staff|g' -e 's|{{PHPSHORT}}|83|g' \
-                      -e 's|{{SECRET}}|x|g' "$t")
+                      -e 's|{{SECRET}}|x|g' -e 's|{{REPO}}|/home/u/brew-dev-stack|g' "$t")
             if printf '%s' "$out" | grep -q '{{'; then
-              echo "unreplaced placeholder in $t:"
+              echo "FAIL $t: unreplaced placeholder after rendering:"
               printf '%s' "$out" | grep -n '{{' | sed 's/^/    /'
               fail=1
             else
@@ -44,15 +85,21 @@ jobs:
           exit $fail
 
       - name: No variable may touch a multibyte character unbraced
+        env:
+          FILES: ${{ steps.files.outputs.shell }}
         run: |
           # `echo "$var…"` is parsed by macOS's stock bash 3.2 as the variable
           # "var<bytes>", which is unbound — the script dies on a fresh Mac and
           # nowhere else. This class has been reintroduced twice; now it is a gate.
-          if grep -rnP '\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7F]' install.sh uninstall.sh bin/devstack bin/site-cert-regen; then
-            echo "FAIL: brace these as \${var} — stock bash 3.2 eats the multibyte char into the name"
-            exit 1
-          fi
-          echo "ok: no unbraced variables against multibyte characters"
+          # grep exits 1 for "no match"; anything above that is an error, not a pass.
+          rc=0
+          # shellcheck disable=SC2086 # FILES is a space-separated list
+          grep -nP '\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7F]' $FILES || rc=$?
+          case $rc in
+            0) echo "FAIL: brace these as \${var} — stock bash 3.2 eats the multibyte char into the name"; exit 1 ;;
+            1) echo "ok: no unbraced variables against multibyte characters" ;;
+            *) echo "FAIL: grep error ($rc)"; exit 1 ;;
+          esac
 
       - name: --help must not leak script body
         run: |
@@ -64,3 +111,65 @@ jobs:
           fi
           printf '%s' "$out" | grep -q 'Usage:' || { echo "--help missing Usage"; exit 1; }
           echo "ok   --help"
+
+  # Users run macOS's stock /bin/bash 3.2; the job above uses Ubuntu's bash 5,
+  # and `#!/usr/bin/env bash` on a runner finds Homebrew's bash 5. Call
+  # /bin/bash explicitly so 3.2-only crashes (empty arrays under set -u,
+  # multibyte names, missing builtins) fail here.
+  bash32:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: /bin/bash is 3.2
+        run: |
+          /bin/bash --version | head -1
+          /bin/bash -c '[ "${BASH_VERSINFO[0]}" = 3 ]'
+
+      - name: /bin/bash -n every shell script
+        run: |
+          files=$(/bin/bash .github/scripts/list-files.sh shell)
+          [ -n "$files" ] || { echo "FAIL: found no shell scripts"; exit 1; }
+          fail=0
+          for f in $files; do
+            if /bin/bash -n "$f"; then echo "ok   $f"; else echo "FAIL $f"; fail=1; fi
+          done
+          exit $fail
+
+      - name: Smoke-run under /bin/bash with a stub brew
+        run: |
+          tmp=$(mktemp -d)
+          prefix="$tmp/prefix"; stub="$tmp/stub"
+          # A prefix that looks like an installed Homebrew, so a dry run that
+          # writes or appends to an existing file is caught, not just new files.
+          mkdir -p "$prefix"/etc/nginx/servers "$prefix"/etc/dnsmasq.d "$prefix"/bin \
+                   "$prefix"/var/log "$stub" "$tmp/home"
+          : > "$prefix/etc/dnsmasq.conf"
+          cat > "$stub/brew" <<STUB
+          #!/bin/sh
+          case "\$1" in
+            --prefix)  echo "$prefix" ;;
+            --version) echo "Homebrew 0.0.0-stub" ;;
+            list)      exit 1 ;;   # list --versions X: nothing is installed
+            *)         echo "stub brew: refusing '\$*'" >&2; exit 1 ;;
+          esac
+          STUB
+          chmod +x "$stub/brew"
+          export PATH="$stub:$PATH" HOME="$tmp/home" SITES_DIR="$tmp/sites"
+          unset XDG_CONFIG_HOME
+          [ "$(brew --prefix)" = "$prefix" ] || { echo "FAIL: stub brew not first on PATH"; exit 1; }
+
+          # Plain commands, not `cmd && echo ok`: under bash -e a failing && list
+          # that is not the step's last command is silently ignored.
+          /bin/bash bin/devstack --help >/dev/null; echo "ok   devstack --help"
+          /bin/bash bin/devstack --version
+          /bin/bash install.sh --help >/dev/null;   echo "ok   install.sh --help"
+
+          touch "$tmp/marker"; sleep 1
+          /bin/bash install.sh --dry-run
+          changed=$(find "$prefix" "$tmp/home" -newer "$tmp/marker")
+          if [ -n "$changed" ]; then
+            echo "FAIL: dry run modified:"; printf '%s\n' "$changed" | sed 's/^/    /'; exit 1
+          fi
+          [ ! -e "$tmp/sites" ] || { echo "FAIL: dry run created $tmp/sites"; exit 1; }
+          echo "ok   dry run modified nothing"

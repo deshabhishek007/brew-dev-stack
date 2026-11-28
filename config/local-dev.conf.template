@@ -33,14 +33,24 @@ server {
     listen 127.0.0.1:443 ssl;
     http2 on;
 
-    server_name ~^(?<sub>[^.]+)\.{{TLD}}$;
+    # site.{{TLD}} and any.site.{{TLD}}: the second form is a subdomain
+    # multisite (WordPress SUBDOMAIN_INSTALL, Laravel tenants) on that site.
+    server_name ~^(?:[^.]+\.)?(?<sub>[^.]+)\.{{TLD}}$;
 
     ssl_certificate     {{BREW}}/etc/nginx/certs/local-{{TLD}}.pem;
     ssl_certificate_key {{BREW}}/etc/nginx/certs/local-{{TLD}}-key.pem;
 
-    # Auto-detect docroot: use public/ when present, else the project root.
+    # Auto-detect docroot: public/ when it holds an entry point (Laravel,
+    # Symfony, a built front end), web/ (Bedrock, Craft), else the project
+    # root. A bare public/ asset folder in a WordPress root is not a docroot.
     set $docroot {{SITES}}/$sub;
-    if (-d {{SITES}}/$sub/public) {
+    if (-f {{SITES}}/$sub/web/index.php) {
+        set $docroot {{SITES}}/$sub/web;
+    }
+    if (-f {{SITES}}/$sub/public/index.html) {
+        set $docroot {{SITES}}/$sub/public;
+    }
+    if (-f {{SITES}}/$sub/public/index.php) {
         set $docroot {{SITES}}/$sub/public;
     }
     root $docroot;
@@ -51,6 +61,21 @@ server {
 
     access_log {{BREW}}/var/log/nginx/{{TLD}}-access.log;
     error_log  {{BREW}}/var/log/nginx/{{TLD}}-error.log;
+
+    # Subdirectory multisite: /blog/wp-admin/… and /blog/wp-login.php are the
+    # main install's files. Only for WordPress, and only when no real file is
+    # there — nginx cannot nest ifs, so the two tests build one flag.
+    set $wp_ms "";
+    if (-f $docroot/wp-config.php) {
+        set $wp_ms "wp";
+    }
+    if (!-e $request_filename) {
+        set $wp_ms "${wp_ms}-missing";
+    }
+    if ($wp_ms = "wp-missing") {
+        rewrite ^/[_0-9a-zA-Z-]+(/wp-(content|admin|includes)/.*)$ $1 last;
+        rewrite ^/[_0-9a-zA-Z-]+(/wp-[a-z-]+\.php)$ $1 last;
+    }
 
     location / {
         try_files $uri $uri/ /index.php?$query_string;
