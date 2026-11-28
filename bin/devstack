@@ -436,15 +436,20 @@ cmd_mysql_perf() {
   cp "$cnf" "$cnf.bak-$(date +%Y%m%d%H%M%S)"
   case "$action" in
     off)
-      if grep -qE '^\s*#\s*performance_schema' "$cnf"; then
-        /usr/bin/sed -i '' 's|^\s*#\s*performance_schema.*|performance_schema      = OFF|' "$cnf"
-      elif ! grep -qE '^\s*performance_schema' "$cnf"; then
+      # Match "performance_schema =" only: my.cnf also has prose comments that
+      # start with "# performance_schema", and those must stay comments.
+      # BSD sed has no \s; [[:space:]] is the portable spelling.
+      if grep -qE '^[[:space:]]*performance_schema[[:space:]]*=' "$cnf"; then
+        /usr/bin/sed -i '' 's|^[[:space:]]*performance_schema[[:space:]]*=.*|performance_schema      = OFF|' "$cnf"
+      elif grep -qE '^[[:space:]]*#[[:space:]]*performance_schema[[:space:]]*=' "$cnf"; then
+        /usr/bin/sed -i '' 's|^[[:space:]]*#[[:space:]]*performance_schema[[:space:]]*=.*|performance_schema      = OFF|' "$cnf"
+      else
         printf '\nperformance_schema      = OFF\n' >> "$cnf"
       fi
       ok "performance_schema = OFF"
       ;;
     on)
-      /usr/bin/sed -i '' 's|^\s*performance_schema\s*=\s*OFF.*|# performance_schema    = OFF  (enabled)|' "$cnf"
+      /usr/bin/sed -i '' 's|^[[:space:]]*performance_schema[[:space:]]*=[[:space:]]*OFF.*|# performance_schema    = OFF  (enabled)|' "$cnf"
       ok "performance_schema enabled (MySQL default)"
       ;;
     *) bad "Use: devstack mysql perf on|off"; exit 1 ;;
@@ -520,6 +525,17 @@ EOF
 # --- new WordPress site ----------------------------------------------------
 # Alphanumeric only: avoids quoting hazards in wp-config.php, SQL and shells.
 site_db_name() { local n="${1//-/_}"; printf 'dev_%s' "${n:0:60}"; }
+
+# MySQL user names stop at 32 characters. Cutting the database name there let
+# two long site names with the same first 28 characters share one user, so the
+# second site got a password that did not work and `rm` of either broke the
+# other. Long names keep a prefix and end in a hash of the full name instead.
+site_db_user() {
+  local db="$1" h
+  (( ${#db} <= 32 )) && { printf '%s' "$db"; return; }
+  h="$(shasum -a 1 <<<"$db")"
+  printf '%s_%s' "${db:0:23}" "${h:0:8}"
+}
 
 # Databases were prefixed wp_ before multiple project types existed.
 site_db_candidates() { local n="${1//-/_}"; printf 'dev_%s\nwp_%s\n' "${n:0:60}" "${n:0:60}"; }
@@ -602,7 +618,7 @@ cmd_new() {
 
   # MySQL identifiers cannot contain hyphens without quoting; normalise.
   local db; db="$(site_db_name "$site")"
-  local dbuser="${db:0:32}"
+  local dbuser; dbuser="$(site_db_user "$db")"
   local dbpass adminpass url
   dbpass="$(gen_password)"
   adminpass="$(gen_password)"
@@ -613,6 +629,26 @@ cmd_new() {
 
   info_step() { printf '  \033[36m·\033[0m %s\n' "$*"; }
 
+  # Any failure from here on (set -e, an explicit exit, ctrl-c) must not leave
+  # a database and a half-built directory behind: a retry would then stop at
+  # "already exists". Globals, because the EXIT trap may run outside this
+  # function's scope. _NEW_DB is set only once the database is ours to drop.
+  _NEW_DONE=0; _NEW_DIR="$dir"; _NEW_DB=""; _NEW_DBKIND="$dbkind"; _NEW_DBUSER="$dbuser"
+  new_cleanup() {
+    [[ "$_NEW_DONE" == 1 ]] && return 0
+    echo
+    bad "Site creation failed — removing what was created"
+    if [[ -n "$_NEW_DB" && "$_NEW_DBKIND" == "pgsql" ]]; then
+      dropdb -h 127.0.0.1 --if-exists "$_NEW_DB" 2>/dev/null && echo "    dropped database $_NEW_DB"
+    elif [[ -n "$_NEW_DB" ]]; then
+      mysql_root -e "DROP DATABASE IF EXISTS \`$_NEW_DB\`;" 2>/dev/null && echo "    dropped database $_NEW_DB"
+      mysql_root -e "DROP USER IF EXISTS '$_NEW_DBUSER'@'127.0.0.1';" 2>/dev/null && echo "    dropped user $_NEW_DBUSER"
+    fi
+    rm -rf "$_NEW_DIR" && echo "    removed $_NEW_DIR"
+    return 0
+  }
+  trap new_cleanup EXIT
+
   if [[ "$dbkind" == "pgsql" ]]; then
     # Local Postgres trusts loopback connections, so the database is owned by
     # your macOS user with no password — there is nothing to generate or leak.
@@ -622,13 +658,18 @@ cmd_new() {
     fi
     info_step "postgres database $db"
     createdb -h 127.0.0.1 "$db"
+    _NEW_DB="$db"
   else
     if grep -q . <<<"$(mysql_root -N -e "SHOW DATABASES LIKE '$db'" 2>/dev/null || true)"; then
       bad "Database '$db' already exists. Drop it or choose another name."; rmdir "$dir" 2>/dev/null; exit 1
     fi
     info_step "database $db"
     mysql_root -e "CREATE DATABASE \`$db\` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+    _NEW_DB="$db"
+    # IF NOT EXISTS alone keeps a leftover user's old password; ALTER makes the
+    # password match the one written into the site's config.
     mysql_root -e "CREATE USER IF NOT EXISTS '$dbuser'@'127.0.0.1' IDENTIFIED BY '$dbpass';"
+    mysql_root -e "ALTER USER '$dbuser'@'127.0.0.1' IDENTIFIED BY '$dbpass';"
     mysql_root -e "GRANT ALL PRIVILEGES ON \`$db\`.* TO '$dbuser'@'127.0.0.1';"
     mysql_root -e "FLUSH PRIVILEGES;"
   fi
@@ -728,6 +769,7 @@ MDEOF
   info_step "certificate"
   SITES_DIR="$SITES_DIR" TLD="$TLD" "$BIN_DIR/site-cert-regen" >/dev/null 2>&1 \
     && ok "certificate now covers $site.$TLD" || warn "certificate regeneration failed — run site-cert-regen"
+  _NEW_DONE=1; trap - EXIT
 
   echo
   ok "$site created ($type)"
@@ -833,7 +875,7 @@ cmd_rm() {
   local dir="$SITES_DIR/$site"
   [[ -e "$dir" ]] || { bad "No such site: $dir"; exit 1; }
 
-  local db="" dbuser db_exists=0 dbengine="mysql" cand
+  local db="" db_exists=0 dbengine="mysql" cand
   while IFS= read -r cand; do
     if grep -q . <<<"$(mysql_root -N -e "SHOW DATABASES LIKE '$cand'" 2>/dev/null || true)"; then
       db="$cand"; db_exists=1; break
@@ -844,7 +886,31 @@ cmd_rm() {
     fi
   done < <(site_db_candidates "$site")
   [[ -z "$db" ]] && db="$(site_db_name "$site")"
-  dbuser="${db:0:32}"
+  # Ask MySQL which users hold grants on this database rather than recomputing
+  # the name: sites made before site_db_user existed used a plain cut at 32
+  # characters. A user that also holds grants on another database is shared
+  # with another site (that same old cut) and is left alone.
+  local dbusers="" shared_users="" u
+  if [[ "$db_exists" == "1" && "$dbengine" == "mysql" ]]; then
+    while IFS= read -r u; do
+      [[ -n "$u" ]] || continue
+      if grep -q . <<<"$(mysql_root -N -e "SELECT 1 FROM mysql.db WHERE User='$u' AND Host='127.0.0.1' AND Db<>'$db' LIMIT 1" 2>/dev/null || true)"; then
+        shared_users+="$u "
+      else
+        dbusers+="$u "
+      fi
+    done <<<"$(mysql_root -N -e "SELECT DISTINCT User FROM mysql.db WHERE Db='$db' AND Host='127.0.0.1'" 2>/dev/null || true)"
+  fi
+
+  # launchd agents and the PHP pin outlive the directory unless removed: a
+  # KeepAlive queue worker would be respawned in a missing folder every 10s,
+  # and a later site with the same name would silently inherit the pin.
+  local workers="" kind
+  for kind in queue schedule; do
+    [[ -f "$HOME/Library/LaunchAgents/$(worker_label "$kind" "$site").plist" ]] && workers+="$kind "
+  done
+  local pinned=0
+  [[ -f "$PHPMAP" ]] && grep -qE "^[[:space:]]*${site}[[:space:]]" "$PHPMAP" && pinned=1
 
   echo "About to remove:"
   [[ "$keep_files" == "0" ]] && echo "  files     $dir  ($(du -sh "$dir" 2>/dev/null | cut -f1))" \
@@ -853,11 +919,16 @@ cmd_rm() {
     echo "  database  $db  (postgres)"
   elif [[ "$db_exists" == "1" && "$keep_db" == "0" ]]; then
     echo "  database  $db  ($(mysql_root -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='$db'" 2>/dev/null) tables)"
-    echo "  db user   $dbuser@127.0.0.1"
+    for u in $dbusers; do echo "  db user   $u@127.0.0.1"; done
+    for u in $shared_users; do echo "  db user   $u@127.0.0.1 kept (also used by another database)"; done
   elif [[ "$db_exists" == "1" ]]; then
     echo "  database  $db  kept (--keep-db)"
   else
     echo "  database  none found named $db"
+  fi
+  if [[ "$keep_files" == "0" ]]; then
+    for kind in $workers; do echo "  worker    $kind ($(worker_label "$kind" "$site"))"; done
+    (( pinned )) && echo "  php pin   $site in $(basename "$PHPMAP")"
   fi
 
   # Uncommitted work is the one thing that cannot be recovered afterwards.
@@ -878,10 +949,18 @@ cmd_rm() {
       dropdb -h 127.0.0.1 "$db" && ok "dropped $db (postgres)"
     else
       mysql_root -e "DROP DATABASE \`$db\`;" && ok "dropped $db"
-      mysql_root -e "DROP USER IF EXISTS '$dbuser'@'127.0.0.1';" && ok "dropped user $dbuser"
+      for u in $dbusers; do
+        mysql_root -e "DROP USER IF EXISTS '$u'@'127.0.0.1';" && ok "dropped user $u"
+      done
     fi
   fi
   if [[ "$keep_files" == "0" ]]; then
+    for kind in $workers; do
+      launchctl bootout "gui/$(id -u)/$(worker_label "$kind" "$site")" 2>/dev/null || true
+      rm -f "$HOME/Library/LaunchAgents/$(worker_label "$kind" "$site").plist"
+      ok "stopped $kind worker"
+    done
+    (( pinned )) && php_map_remove "$site" && ok "removed PHP pin"
     rm -rf "$dir" && ok "removed $dir"
   fi
 
