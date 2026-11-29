@@ -151,6 +151,7 @@ jobs:
             --prefix)  echo "$prefix" ;;
             --version) echo "Homebrew 0.0.0-stub" ;;
             list)      exit 1 ;;   # list --versions X: nothing is installed
+            info)      exit 0 ;;   # info --formula X: every formula exists
             *)         echo "stub brew: refusing '\$*'" >&2; exit 1 ;;
           esac
           STUB
