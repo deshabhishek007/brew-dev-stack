@@ -16,7 +16,7 @@ server {
     root $t_root;
     index index.php index.html;
     charset utf-8;
-    client_max_body_size 128M;
+    client_max_body_size 520M;
 
     access_log {{BREW}}/var/log/nginx/tunnel-access.log;
     error_log  {{BREW}}/var/log/nginx/tunnel-error.log;
@@ -44,10 +44,18 @@ server {
 
     # A tunnel publishes the whole docroot. Refuse what a local site keeps
     # lying around but should never be public: WordPress's debug.log (`new`
-    # turns it on), database dumps, backups and archives, editor leftovers.
-    location ~* (\.(log|sql|sql\.gz|sqlite|bak|old|orig|save|swp|zip|tar|tgz|gz|7z)$|/wp-content/(updraft|ai1wm-backups|backups?)/) {
+    # turns it on), database dumps and data files, backups and archives,
+    # editor leftovers, dependency trees (a stray phpunit in vendor/ is remote
+    # code execution) and PHP dropped into uploads.
+    location ~* (\.(log|sql|sql\.gz|sqlite|sqlite3|db|dump|csv|bak|old|orig|save|swp|zip|tar|tgz|gz|bz2|xz|7z|rar)$|~$|/(vendor|node_modules)/|/(composer\.(json|lock)|package(-lock)?\.json|yarn\.lock)$|/wp-content/(updraft|ai1wm-backups|backups?)/|/wp-content/uploads/.*\.php$) {
         return 404;
     }
+
+    # Xdebug starts a debug session for any request carrying its trigger, and
+    # would pause a stranger's request at your breakpoints. (A trigger in a
+    # POST body cannot be seen here; queries and cookies cover the usual ways.)
+    if ($args ~* "XDEBUG_") { return 403; }
+    if ($http_cookie ~* "XDEBUG_") { return 403; }
 
     location / { try_files $uri $uri/ /index.php?$query_string; }
 

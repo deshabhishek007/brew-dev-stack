@@ -13,7 +13,7 @@ nothing listens beyond `127.0.0.1`.
 | **PHP** | every Homebrew `php@8.x` — switchable globally **or per site** · Xdebug (trigger-based) |
 | **Databases** | MySQL · PostgreSQL + pgvector · Redis · Adminer & phpMyAdmin UIs |
 | **Sites** | one-command **WordPress**, **Laravel** or plain PHP — database (MySQL **or Postgres**), config, certificate included |
-| **Mail** | Mailpit — every `mail()` captured, nothing can reach a real inbox |
+| **Mail** | Mailpit — every `mail()` captured (SMTP plugins: see [Mail](#mail)) |
 | **Laravel** | managed `queue:work` and `schedule:work` workers per site |
 | **Webhooks** | Cloudflare quick tunnels — public URL, no account, hostname rewritten on the fly |
 | **Cockpit** | read-only dashboard at `https://devstack.test` · `devstack` CLI · `--json` for scripts |
@@ -23,6 +23,7 @@ nothing listens beyond `127.0.0.1`.
 ## Sixty seconds after installing
 
 ```bash
+devstack config                   # once: your name and email for WordPress admins
 devstack new blog                 # a full WordPress: database, config, admin login
 devstack new api --type=laravel   # composer create-project, .env wired, migrated
 devstack tunnel blog              # a public URL for Stripe / GitHub webhooks
@@ -46,8 +47,11 @@ site to the certificate itself; for a folder you create by hand, run `devstack r
 It grew out of cleaning up a real machine: years of Valet-then-Herd leftovers — a
 root php-fpm daemon from an uninstalled tool, a dnsmasq chain pointing into an empty
 directory, TLS still served from a CA of a tool abandoned two migrations ago. Those
-tools work, but they own ports 80 and 443, install root helpers, ship their own PHP
-builds — and when you leave, the leftovers stay, invisibly, for years.
+tools work, but they keep their state in places of their own, ship their own PHP
+builds — and when you leave, the leftovers stay, invisibly, for years. This stack also
+runs nginx and dnsmasq as root on ports 80, 443 and 53 (see [Security model](#security-model));
+the difference is that every file involved is plain Homebrew configuration, listed
+below, and `uninstall.sh` puts back what was there.
 
 Here the same conveniences are plain configuration you own:
 
@@ -141,7 +145,8 @@ DB_ADMIN_PASS="…"
 `SITES_DIR`, `TLD` and `PHP_VERSION` are chosen at install time and recorded in
 `~/.config/brew-dev-stack/config` (or `$XDG_CONFIG_HOME/brew-dev-stack/config`), so every
 command afterwards uses the same values. Environment variables still override them for
-a single invocation — for every command, including `new` and `config`.
+a single invocation of any command; only `install.sh` records the values it is given
+(`devstack config` changes the admin name, email and username and nothing else).
 
 ```bash
 SITES_DIR=~/code TLD=localdev ./install.sh   # recorded, not just used once
@@ -248,13 +253,30 @@ Mailpit fixes that at the stack level rather than per site:
 | SMTP | `127.0.0.1:1025` |
 | Bound to | **127.0.0.1 only** — captured mail contains password-reset links |
 
-`sendmail_path` is set in **every installed PHP version's** `conf.d`, so every PHP
-application is captured — WordPress included, with no plugin, and `wp-cli` under
+`sendmail_path` is set in **every installed PHP version's** `conf.d`, so everything that
+sends through `mail()` is captured — WordPress's default mailer included, and `wp-cli` under
 whichever `php` Homebrew linked last. A version Homebrew adds later (installing or
 upgrading `composer` or `wp-cli` pulls in the newest `php`) has none of the stack's
 settings until you run `devstack php sync`; `devstack doctor` checks every version and
 says so. New Laravel sites additionally get `MAIL_*` written into `.env`, so queued
 mail and mailable previews work natively.
+
+**What `sendmail_path` cannot catch:** code that talks SMTP itself. A site cloned from
+production with WP Mail SMTP, FluentSMTP, Post SMTP or an SES / SendGrid / Mailgun
+plugin configured sends through that provider, to real people. Turn the plugin off, or
+drop this into the site's `wp-content/mu-plugins/mailpit.php` to force every PHPMailer
+send to Mailpit:
+
+```php
+<?php // Local only: every wp_mail() goes to Mailpit, whatever the SMTP plugin says.
+add_action( 'phpmailer_init', function ( $m ) {
+    $m->isSMTP(); $m->Host = '127.0.0.1'; $m->Port = 1025;
+    $m->SMTPAuth = false; $m->SMTPSecure = ''; $m->SMTPAutoTLS = false;
+}, PHP_INT_MAX );
+```
+
+(API-based plugins that do not use PHPMailer at all still need turning off.) Laravel
+sites made elsewhere: check `MAIL_MAILER` / `MAIL_HOST` in `.env`.
 
 Binding to 127.0.0.1 is not enough on its own: a web page can use **DNS rebinding** to
 point its own hostname at 127.0.0.1 and read Mailpit's API as a same-origin request.
@@ -275,9 +297,12 @@ devstack logs mysite       # a site's WordPress debug.log
 devstack logs all          # nginx and PHP together
 ```
 
-Xdebug is configured with `start_with_request = trigger`, so it stays dormant until you
-ask for it — always-on step debugging slows every request noticeably. Trigger with
-`?XDEBUG_TRIGGER=1`, or a browser helper extension. It listens on port 9003.
+Xdebug is configured with `xdebug.mode = debug` and `start_with_request = trigger`, so
+it stays dormant until you ask for it — always-on step debugging slows every request
+noticeably. Trigger with `?XDEBUG_TRIGGER=1`, or a browser helper extension. It
+connects to your IDE on port 9003. For readable stack traces and `var_dump` output, add
+`develop` (`xdebug.mode = debug,develop` in `zz-xdebug.ini`) — that mode runs on every
+request and every wp-cli call.
 
 **Xdebug is not in Homebrew.** It is a `pecl` build tied to one PHP version, so it lives
 outside `brew upgrade` and must be built for each version you use — `devstack php <ver>`
@@ -287,6 +312,8 @@ says so when it finishes. It is built and checked with that version's own `php` 
 
 New sites also get `WP_DEBUG` / `WP_DEBUG_LOG` (WordPress) and `.env` debug defaults
 (Laravel), and PHP errors are written to `$(brew --prefix)/var/log/php-error.log`.
+Every PHP version gets development limits: 512M memory, 512M uploads, 300s execution
+(nginx waits as long), and 5000 input variables for big WordPress menus.
 
 ## Redis
 
@@ -296,7 +323,14 @@ devstack install redis [--php=8.2]
 
 Installs Redis, binds it to 127.0.0.1, and builds the **phpredis** extension — Laravel
 can fall back to the pure-PHP `predis` package, but WordPress object-cache plugins need
-the extension. Use a different `REDIS_DB` per site to keep them apart.
+the extension.
+
+Sites sharing one Redis read each other's cache unless they are kept apart — two
+WordPress sites with the default `wp_` prefix share `alloptions`, and one can redirect to
+the other's `siteurl`. `devstack new` sets `WP_CACHE_KEY_SALT` to the site's name; for
+other sites add `define( 'WP_CACHE_KEY_SALT', 'mysite:' );` (or the plugin's own
+`WP_REDIS_PREFIX` / `WP_REDIS_DATABASE`). Laravel prefixes keys with `APP_NAME`, so keep
+those distinct.
 
 ## Laravel workers
 
@@ -307,17 +341,22 @@ devstack queue myapp           # status
 ```
 
 Both run under launchd, survive logout, and log to the site's own
-`storage/logs/devstack-{queue,schedule}.log` (started over past 10 MB, since launchd
-never rotates it). The queue worker uses `--max-time=3600` so it recycles hourly — a
+`storage/logs/devstack-{queue,schedule}.log`. launchd never rotates it; the log is
+started over when it is past 10 MB at the time a worker is (re)started — a worker that
+runs for weeks is not trimmed meanwhile. The queue worker uses `--max-time=3600` so it recycles hourly — a
 long-lived worker otherwise keeps running stale code after you edit a job.
 
 - **Same PHP as the web.** Workers run the version nginx serves the site with, pinned or
   default, and are rewritten automatically when you `devstack php` either.
 - **A real PATH.** launchd starts agents with `/usr/bin:/bin:/usr/sbin:/sbin`; workers get
-  Homebrew's bin as well, so jobs that call `node`, `composer` or `pg_dump` work.
+  Homebrew's bin as well, so jobs that call Homebrew's `node`, `composer` or `pg_dump`
+  work. A `node` from nvm, fnm or volta is not on that PATH — call it by full path.
 - **"Started" means running.** A worker that exits at once (a bad `.env`, a missing
-  extension) is reported as failing with its last log lines, not as started.
-- `devstack rm` stops a site's workers before dropping its database.
+  extension) is reported with its last log lines and removed, so launchd does not
+  relaunch it every 10 seconds.
+- `devstack rm` stops a site's workers before dropping its database (with
+  `--keep-files` too). `devstack queue <site> off` works for a site folder you already
+  deleted, and `devstack doctor` lists workers whose site is gone.
 
 ### Vite and Reverb over HTTPS
 
@@ -327,19 +366,28 @@ the stack's certificate in `vite.config.js`:
 
 ```js
 import fs from 'node:fs';
-const cert = '/opt/homebrew/etc/nginx/certs/local-test';   // $(brew --prefix)/etc/nginx/certs
+// $(brew --prefix)/etc/nginx/certs/local-<TLD> — /usr/local on Intel Macs,
+// and local-test only while your TLD is .test.
+const cert = '/opt/homebrew/etc/nginx/certs/local-test';
 export default defineConfig({
   server: {
     host: 'myapp.test',
     https: { key: fs.readFileSync(`${cert}-key.pem`), cert: fs.readFileSync(`${cert}.pem`) },
     hmr: { host: 'myapp.test' },
+    // Vite 6.0.9+ allows only localhost origins by default; laravel-vite-plugin
+    // sets this for you, plain Vite (Symfony, Craft) needs it.
+    cors: { origin: 'https://myapp.test' },
   },
   // plugins: [laravel({ … })],
 });
 ```
 
 Reverb takes the same pair: set `REVERB_SCHEME=https`, `REVERB_HOST=myapp.test`, and
-the `tls` options in `config/reverb.php` to those two files.
+the `tls` options in `config/reverb.php` to those two files. Also set
+`REVERB_SERVER_HOST=127.0.0.1`: Reverb's default, `0.0.0.0`, serves it to your whole
+network. PHP broadcasting to Reverb over https trusts the certificate only if the mkcert
+CA is in Homebrew's OpenSSL bundle — if broadcasts fail with cURL error 60, run
+`mkcert -install` again, then `brew postinstall ca-certificates`.
 
 ## Public tunnels for webhooks
 
@@ -347,7 +395,7 @@ the `tls` options in `config/reverb.php` to those two files.
 devstack tunnel myapp
 ```
 
-Opens a Cloudflare quick tunnel — a random `trycloudflare.com` URL, no account needed,
+The first run installs `cloudflared` (Cloudflare's tunnel client) from Homebrew. It opens a Cloudflare quick tunnel — a random `trycloudflare.com` URL, no account needed,
 gone when you press ctrl-c. This is how you test Stripe, Twilio or GitHub callbacks
 against a local site.
 
@@ -385,13 +433,21 @@ or database changes**, and it catches URLs baked into post content, which
 What else the tunnel does:
 
 - **Refuses what should never be public:** `debug.log` (which `devstack new` turns on),
-  `.sql`/`.log`/`.bak` files, archives, and backup-plugin folders return 404. Everything
-  else in the docroot is served.
+  `.sql`/`.log`/`.bak`/`.db`/`.csv` files, archives, editor leftovers, backup-plugin
+  folders, `vendor/` and `node_modules/`, `composer.json`/`package.json` and their
+  locks, and PHP files under `wp-content/uploads/` return 404. Everything else in the
+  docroot is served.
+- **Hides PHP errors from visitors:** `display_errors` is off for tunnel requests (the
+  local vhost keeps it on). An app that turns it back on wins, so the tunnel warns about
+  `WP_DEBUG` with `WP_DEBUG_DISPLAY` not false, and about Laravel's `APP_DEBUG=true`.
+  Requests carrying an Xdebug trigger (query or cookie) are refused.
+- **Never the stack's own tools:** `devstack`, `phpmyadmin`, `adminer` and `mailpit` run
+  with no passwords and cannot be tunnelled.
 - **Passes the visitor's address:** every request arrives from cloudflared on
   127.0.0.1, so the real one is taken from Cloudflare's `CF-Connecting-IP`. Login rate
   limiters see visitors, not one trusted localhost.
-- **Warns about `APP_DEBUG=true`:** a Laravel site with it on would show its error
-  pages, environment details included, to anyone.
+- **Warns about Vite's dev server** (`public/hot`): remote visitors cannot reach it, so
+  run `npm run build` first.
 - **One tunnel at a time**, since the target and metrics port are shared.
 
 `Accept-Encoding` is cleared for PHP requests, because `sub_filter` cannot rewrite a compressed body: if
@@ -568,8 +624,8 @@ accepted everywhere, and is what subdomain multisite needs. Re-run it (or
 Both forms work with no configuration. **Subdomain** installs (`blog.site.test`): the
 vhost serves `*.site.test` from `site`, and the certificate covers it. **Subdirectory**
 installs (`site.test/blog/`): for WordPress sites, requests for `/<sub>/wp-admin/…`,
-`/<sub>/wp-includes/…` and `/<sub>/wp-*.php` that match no real file are served from
-the main install, as WordPress's own nginx rules do.
+`/<sub>/wp-includes/…` and `/<sub>/*.php` (`wp-login.php`, `xmlrpc.php`…) that match no
+real file are served from the main install, as WordPress's own nginx rules do.
 
 ### Bound to 127.0.0.1, not `*`
 
@@ -598,7 +654,8 @@ is not mistaken for a Laravel app. `devstack list` and the tunnel use the same r
 What holds:
 
 - Every service listens on 127.0.0.1 only, and nginx answers only `*.test` hostnames —
-  a DNS-rebinding request with a foreign `Host` gets nothing. Mailpit, which listens on
+  on port 80 and 443 alike, a request with a foreign `Host` (DNS rebinding, a local tool
+  setting its own) gets the connection closed, never the sites folder. Mailpit, which listens on
   its own port, checks `Host` itself (see *Catching outgoing mail*).
 - The dashboard is read-only, so there is nothing for a cross-site request to trigger.
 - php-fpm sockets are mode `0600`: nginx's workers run as you, and no other account can
@@ -631,8 +688,11 @@ you actually need query analysis — the file documents how.
 
 ## Troubleshooting
 
-`devstack doctor` checks all of the below. See [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)
-for the full list, including migrating away from Valet or Herd.
+Start with `devstack doctor`: DNS, the certificate (presence, expiry, CA), nginx syntax,
+ports, every PHP version in use (installed, socket, stack settings, extensions, mail
+routing), MySQL, leftover Valet/Herd/MAMP, workers of deleted sites, a moved checkout,
+and a sites folder macOS privacy protection guards. [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)
+covers those and what doctor cannot check, including migrating away from Valet or Herd.
 
 ## Uninstalling
 
@@ -644,10 +704,21 @@ It removes everything the stack created — services, agents and workers, vhosts
 certificates, the stack's PHP settings in every version, the dnsmasq rule, the
 dashboard and tool links, caches, logs and the config file — and **restores** the files
 it replaced (`nginx.conf`, `my.cnf`, each php-fpm pool) from the backups taken before
-the first install, re-enabling any Valet pools it had disabled. It removes only what is
-the stack's: your own `adminer` or `phpmyadmin` folder stays, and `/etc/resolver/test`
-stays if Valet or Herd still uses it. Your projects, databases and Homebrew packages are
-not touched; it lists what it deliberately left.
+the first install, re-enabling any Valet pools it had disabled. The original is the newest
+backup that is not itself a stack file (`.bak-*`, or older installs' `.backup-*` /
+`.orig-*`); with none, Homebrew's `.default` copy; with neither, the file is left as is
+and listed — a config a service needs is never just deleted.
+
+It removes only what is the stack's: an `adminer` folder without the stack's marker, a
+`phpmyadmin` folder of your own, a dnsmasq `conf-dir` line it did not add, and
+`/etc/resolver/test` while Valet or Herd still uses it all stay. A running tunnel is
+closed. Your projects, databases and Homebrew packages are not touched; it lists what it
+deliberately left, and anything it could not put back.
+
+**Mail afterwards is discarded, not delivered:** each PHP's `zz-mailpit.ini` is
+rewritten to `sendmail_path = /usr/bin/true`, so a test site cannot email a real person
+once Mailpit is gone. Delete those files to send through the system MTA again — or
+before moving to Valet or Herd, which use the same Homebrew PHP.
 
 ## Requirements
 

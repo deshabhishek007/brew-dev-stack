@@ -1,5 +1,73 @@
 # Changelog
 
+## Unreleased
+
+Fixes from a second round of lifecycle persona audits.
+
+### Uninstall
+- No longer deletes a PHP version's `www.conf` / `php-fpm.conf` when it finds no
+  backup: it falls back to Homebrew's `.default` copy, and never deletes a config
+  a service needs. `devstack php` now backs those files up before its first edit.
+- Recognises originals named `.backup-*` / `.orig-*` and pre-0.2.0 stack files, so
+  it no longer "restores" an old copy of the stack's own `nginx.conf` or deletes
+  `my.cnf`.
+- Restores `phpmyadmin.config.inc.php` instead of deleting it; removes vhost
+  backups that a stock `include servers/*` would load; removes only the dnsmasq
+  `conf-dir` line it added; removes Adminer only when marked as the stack's (the
+  same rule install uses); closes a running tunnel; says that `mail()` is then
+  discarded; accepts `--help` and rejects unknown options.
+
+### Install
+- Stops before writing any configuration when a formula does not exist or fails to
+  install (a bad `PHP_VERSION` used to point every site at a missing socket).
+- Rejects a relative `SITES_DIR` or one with spaces or `& | ;` (they broke the
+  nginx config), warns for `~/Documents`/`Desktop`/`Downloads` and `.local`.
+- Probes ports 80/443/3306 with `nc` (lsof cannot see other users' sockets).
+- The dry run compares content like a real run, and lists the CLI relink, the
+  php-fpm restarts and the vhost-backup move.
+- Final steps print `restart` (a running service ignores `start`), the installed
+  MySQL formula, `devstack install postgres` when Postgres was installed, and
+  `devstack config`. php-fpm edits now come only from `devstack php sync`.
+- Vhost backups live in `etc/nginx/brew-dev-stack-backups/`, not `servers/`.
+
+### Security
+- nginx closes HTTPS connections for unknown hostnames; before, port 443 served
+  the sites folder itself, outside every docroot.
+- The tunnel refuses the stack's own tools, hides PHP errors from visitors,
+  refuses Xdebug triggers, `vendor/`, `node_modules/`, lock files, data files and
+  PHP under `wp-content/uploads/`, and warns about `WP_DEBUG_DISPLAY` and Vite.
+- Adminer is a pinned release checked against its published SHA-256.
+- `config --show` masks `DB_ADMIN_PASS`.
+
+### CLI
+- `doctor`: a served PHP version that is missing or has no socket, a moved
+  checkout, certificate expiry and CA, workers of deleted sites, blocked ports, a
+  privacy-protected sites folder; its nginx test no longer logs `[emerg]` lines.
+- `rm`: refuses when MySQL is down, keeps a database another site's config uses
+  (`foo-bar` / `foo_bar`), stops workers with `--keep-files`, names a config's
+  database it will not drop; reserved names (`default`, `devstack`, `mailpit`,
+  `phpmyadmin`, `adminer`) are refused by `new`, `rm` and `tunnel`.
+- `new`: only WordPress needs `devstack config`; WordPress sites get
+  `WP_CACHE_KEY_SALT`; Laravel no longer migrates against sqlite first, and a
+  failed migration shows why.
+- Workers: one that will not stay up is removed instead of relaunching forever;
+  `off` works for a deleted site; a default-PHP change leaves pinned sites' workers
+  alone.
+- `mysql perf` restarts the installed MySQL formula and uses `DB_ADMIN_*`;
+  `config` changes only the admin keys (one-off overrides are no longer saved).
+- PHP limits: 512M uploads, 300s execution, 5000 input vars; Xdebug defaults to
+  `mode = debug`. Multisite subsites get `xmlrpc.php` and every other root `.php`.
+- `creds` reads Symfony `DATABASE_URL` and Craft `CRAFT_DB_*`; `logs <site>` finds
+  Bedrock and Laravel logs; `list --json` keeps names as strings.
+
+### MCP server and dashboard
+- MCP: stderr of failed commands reaches the agent; `create_site` rejects unknown
+  types; site names stay strings; schemas carry limits and annotations; untrusted
+  fields are marked; mail bodies are capped; `read_log` has `nginx-main`.
+- Dashboard: counts WordPress `debug.log` errors per site, reads any config
+  quoting style, finds the Homebrew prefix like the CLI, names the tunnelled site
+  from the tunnel state, shows full config paths.
+
 ## 0.2.0 — 2026-11-28
 
 Fixes from a review of the codebase and eight persona audits (first install,

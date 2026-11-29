@@ -26,7 +26,14 @@
         return;
     }
 
-    $forms = static function (string $from, string $to): array {
+    // Strangers read this response: no stack traces, paths or argument values.
+    // ini_set lasts one request, so the local vhost keeps showing errors. An
+    // app that turns display back on (WP_DEBUG_DISPLAY, APP_DEBUG) wins —
+    // `devstack tunnel` warns about those.
+    ini_set('display_errors', '0');
+    ini_set('display_startup_errors', '0');
+
+    $forms =static function (string $from, string $to): array {
         return [
             ["https://$from", "http://$from", "https:\\/\\/$from", "http:\\/\\/$from",
              'https%3A%2F%2F' . $from, 'http%3A%2F%2F' . $from, "//$from"],

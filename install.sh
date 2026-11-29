@@ -102,8 +102,18 @@ ok "Homebrew at $BREW"
 
 [[ "$TLD" =~ ^[a-z][a-z0-9-]*$ ]] || die "TLD must be a single lowercase label (got '$TLD')."
 [[ "$PHP_VERSION" =~ ^[0-9]+\.[0-9]+$ ]] || die "PHP_VERSION must look like 8.3 (got '$PHP_VERSION')."
-# Every script sources the config, so recorded values must be safe inside "".
-[[ "$SITES_DIR" != *[\"\$\`\\]* ]] || die "SITES_DIR may not contain a quote, \$, backtick or backslash."
+# Every script sources the config, so recorded values must be safe inside "";
+# the path is also written unquoted into nginx config and through sed, where
+# whitespace, & | ; and quotes all break it.
+# The repo path is baked into nginx config through sed too.
+[[ ! "$SCRIPT_DIR" =~ [[:space:]] && "$SCRIPT_DIR" != *[\"\'\$\`\\\&\|\;{}]* ]] || die "move the repository to a path without spaces or & | ; quotes (it is at $SCRIPT_DIR)."
+[[ "$SITES_DIR" == /* ]] || die "SITES_DIR must be an absolute path (got '$SITES_DIR')."
+[[ ! "$SITES_DIR" =~ [[:space:]] && "$SITES_DIR" != *[\"\'\$\`\\\&\|\;{}]* ]] || die "SITES_DIR may not contain spaces, quotes, \$ \` \\ & | ; { or } (got '$SITES_DIR')."
+SITES_DIR="${SITES_DIR%/}"
+case "$SITES_DIR/" in
+  "$HOME"/Documents/*|"$HOME"/Desktop/*|"$HOME"/Downloads/*)
+    warn "$SITES_DIR is in a folder macOS privacy protection guards — nginx and php-fpm will get 403 / 'File not found' unless you grant them Full Disk Access. ~/sites avoids that." ;;
+esac
 [[ -n "$OLD_TLD" && "$OLD_TLD" != "$TLD" ]] && info "TLD changes from .$OLD_TLD to .$TLD"
 [[ -n "$OLD_SITES_DIR" && "$OLD_SITES_DIR" != "$SITES_DIR" ]] && info "sites directory changes from $OLD_SITES_DIR to $SITES_DIR"
 
@@ -112,9 +122,19 @@ ok "Homebrew at $BREW"
 [[ -d "$HOME/.config/valet" ]] && warn "Laravel Valet is configured (~/.config/valet). Run 'valet uninstall --force' first, or its nginx/dnsmasq/php pools will fight this stack."
 pgrep -qf '/Applications/Herd.app' && warn "Herd is running and binds ports 80, 443 and 53 — quit it before starting this stack."
 pgrep -qf '/Applications/MAMP' && warn "MAMP is running — it may hold ports 80, 443 and 3306."
+# lsof without root cannot see other users' sockets (Apple's httpd, a root
+# nginx from elsewhere), so probe the port itself.
+port_open() { nc -z -G1 127.0.0.1 "$1" >/dev/null 2>&1; }
+for port in 80 443; do
+  # nginx renames itself "nginx: master process …", so -x nginx never matches.
+  if port_open "$port" && ! pgrep -qf 'nginx: master'; then
+    warn "something other than nginx already listens on port $port — nginx will fail to start until it is stopped (sudo lsof -nP -iTCP:$port -sTCP:LISTEN)"
+  fi
+done
 # Reserved-for-testing TLDs never resolve publicly, so they are safe to hijack.
 case "$TLD" in
   test|localhost|example|invalid|localdev) ;;
+  local) warn "'.local' belongs to Bonjour (mDNS): macOS resolves it over multicast first, so lookups are slow or go to other devices. Use .test." ;;
   *) warn "'$TLD' is not an IANA reserved TLD. If it becomes a real domain, you will shadow it." ;;
 esac
 
@@ -139,7 +159,7 @@ EXISTING_MYSQL="$(brew list --formula 2>/dev/null | grep -E '^(mysql|mariadb|per
 if [[ "$WITH_MYSQL" == "1" ]]; then
   if [[ -n "$EXISTING_MYSQL" ]]; then
     ok "$EXISTING_MYSQL (already installed — using it)"
-  elif lsof -nP -iTCP:3306 -sTCP:LISTEN >/dev/null 2>&1; then
+  elif port_open 3306; then
     warn "something already listens on 3306 (DBngin, MAMP, Docker?) — not installing MySQL; set DB_ADMIN_USER/DB_ADMIN_PASS in $CFG if it has a root password"
     WITH_MYSQL=0
   else
@@ -151,51 +171,68 @@ fi
 # Installing it alongside an older postgres appears to succeed, then
 # CREATE EXTENSION vector fails — so default to a version it supports.
 [[ "$WITH_POSTGRES" == "1" ]] && FORMULAE+=("postgresql@${PG_VERSION}")
-[[ "$WITH_PGVECTOR" == "1" ]] && FORMULAE+=(pgvector)
+if [[ "$WITH_PGVECTOR" == "1" ]]; then
+  [[ "$WITH_POSTGRES" == "1" ]] || die "WITH_PGVECTOR=1 needs WITH_POSTGRES=1."
+  [[ "$PG_VERSION" =~ ^[0-9]+$ && "$PG_VERSION" -ge 17 ]] || die "pgvector's bottle needs PostgreSQL 17 or newer (PG_VERSION=$PG_VERSION)."
+  FORMULAE+=(pgvector)
+fi
+# A name that is not a formula must stop the install here, before any config
+# points nginx at a PHP socket that will never exist.
+for f in "${FORMULAE[@]}"; do
+  brew info --formula "$f" >/dev/null 2>&1 || die "no Homebrew formula named '$f'$([[ "$f" == php@* ]] && printf ' — is PHP_VERSION=%s right? (brew search php@)' "$PHP_VERSION")"
+done
 for f in "${FORMULAE[@]}"; do
   if brew list --versions "$f" >/dev/null 2>&1; then
     ok "$f (already installed)"
   else
     if is_dry; then dry "brew install $f"; else
       info "installing ${f}…"
-      brew install "$f" >/dev/null && ok "$f"
+      brew install "$f" >/dev/null || die "brew install $f failed — nothing was configured yet; fix that and re-run"
+      ok "$f"
     fi
   fi
 done
+FPM_POOL="$BREW/etc/php/$PHP_VERSION/php-fpm.d/www.conf"
+is_dry || [[ -f "$FPM_POOL" ]] || die "php-fpm pool config not found at $FPM_POOL — nothing was configured yet"
 
 # --- render templates ------------------------------------------------------
 # install_file <new-content-file> <destination>: replace only when the content
 # differs, and back up only what is replaced — so a re-run that changes
 # nothing writes nothing, and .bak files do not pile up.
+# Backups of vhosts go outside servers/: an nginx.conf that includes
+# servers/* (Homebrew's stock one, restored by uninstall) would load them.
+NGINX_BAK="$BREW/etc/nginx/brew-dev-stack-backups"
 install_file() {
   if [[ -f "$2" ]] && cmp -s "$1" "$2"; then rm -f "$1"; return 0; fi
-  [[ -f "$2" ]] && cp "$2" "$2.bak-$(date +%Y%m%d%H%M%S)" && info "backed up $(basename "$2")"
+  if is_dry; then rm -f "$1"; dry "$([[ -f "$2" ]] && echo update || echo write) $2"; return 0; fi
+  if [[ -f "$2" ]]; then
+    local bak; bak="$2.bak-$(date +%Y%m%d%H%M%S)"
+    [[ "$(dirname "$2")" == */nginx/servers ]] && { mkdir -p "$NGINX_BAK"; bak="$NGINX_BAK/$(basename "$bak")"; }
+    cp "$2" "$bak" && info "backed up $(basename "$2")"
+  fi
   mv "$1" "$2"
 }
 render() {  # render <template> <destination>
-  if is_dry; then dry "write $2"; return 0; fi
   local tmp; tmp="$(mktemp)"
   sed -e "s|{{BREW}}|$BREW|g" \
       -e "s|{{SITES}}|$SITES_DIR|g" \
       -e "s|{{TLD}}|$TLD|g" \
       -e "s|{{USER}}|$USER|g" \
       -e "s|{{GROUP}}|$GROUP|g" \
-      -e "s|{{PHPSHORT}}|$PHPSHORT|g" \
       -e "s|{{REPO}}|$SCRIPT_DIR|g" \
       "$1" > "$tmp"
   chmod 644 "$tmp"
   install_file "$tmp" "$2"
 }
-sed_file() {  # sed_file <file> <sed args…> — in place, backed up only if it changes
-  local f="$1" tmp; shift
-  tmp="$(mktemp)"
-  /usr/bin/sed "$@" "$f" > "$tmp"
-  chmod "$(stat -f %Lp "$f")" "$tmp"
-  install_file "$tmp" "$f"
-}
 
 bold "Writing configuration"
 is_dry || mkdir -p "$BREW"/etc/nginx/{servers,certs} "$BREW"/var/log/nginx "$BREW"/var/run "$BREW"/etc/dnsmasq.d
+# Earlier releases left their vhost backups inside servers/; move them out.
+for b in "$BREW"/etc/nginx/servers/{local-dev,zz-tunnel,mailpit}.conf.*; do
+  [[ -f "$b" ]] || continue
+  if is_dry; then dry "move $(basename "$b") out of servers/ into $NGINX_BAK"
+  else mkdir -p "$NGINX_BAK" && mv "$b" "$NGINX_BAK/" && info "moved $(basename "$b") to $NGINX_BAK"; fi
+done
 
 render "$SCRIPT_DIR/config/nginx.conf.template"    "$BREW/etc/nginx/nginx.conf"
 render "$SCRIPT_DIR/config/local-dev.conf.template" "$BREW/etc/nginx/servers/local-dev.conf"
@@ -227,65 +264,45 @@ if ! grep -q "^conf-dir=$BREW/etc/dnsmasq.d" "$BREW/etc/dnsmasq.conf" 2>/dev/nul
   if is_dry; then dry "append conf-dir=$BREW/etc/dnsmasq.d/ to $BREW/etc/dnsmasq.conf"
   else echo "conf-dir=$BREW/etc/dnsmasq.d/,*.conf  # added by brew-dev-stack" >> "$BREW/etc/dnsmasq.conf"; fi
 fi
-# A TLD change leaves the old one's resolver rule and certificate behind.
-if [[ -n "$OLD_TLD" && "$OLD_TLD" != "$TLD" ]]; then
-  if is_dry; then dry "remove the .$OLD_TLD dnsmasq rule and certificate"
-  else
-    rm -f "$BREW/etc/dnsmasq.d/${OLD_TLD}-tld.conf" "$BREW/etc/nginx/certs/local-${OLD_TLD}.pem" "$BREW/etc/nginx/certs/local-${OLD_TLD}-key.pem"
-    ok "removed the .$OLD_TLD dnsmasq rule and certificate"
-  fi
-  [[ -f "/etc/resolver/$OLD_TLD" ]] && warn "remove the old resolver yourself:  sudo rm /etc/resolver/$OLD_TLD"
-fi
 ok "dnsmasq"
 
-# php-fpm: unix socket avoids port collisions with other PHP versions.
-FPM_POOL="$BREW/etc/php/$PHP_VERSION/php-fpm.d/www.conf"
-FPM_CONF="$BREW/etc/php/$PHP_VERSION/php-fpm.conf"
+# php-fpm (its own socket, mode 0600, its own log) and every version's
+# conf.d are set by `devstack php sync` below — one implementation, in devstack.
 if is_dry; then
-  dry "point $FPM_POOL at $BREW/var/run/php${PHPSHORT}-fpm.sock (mode 0600, owner $USER)"
-  dry "set per-version error log in $FPM_CONF"
-  dry "write zz-error-log.ini (errors, 512M memory, 128M uploads) and zz-mailpit.ini into EVERY installed PHP's conf.d"
-elif [[ -f "$FPM_POOL" ]]; then
-  # Mode 0600: nginx's workers run as you (nginx.conf `user`), so nothing else
-  # needs the socket. Group access would hand every account in `staff` —
-  # every standard macOS user — PHP execution as you.
-  sed_file "$FPM_POOL" \
-    -e "s|^listen = .*|listen = $BREW/var/run/php${PHPSHORT}-fpm.sock|" \
-    -e "s|^;\{0,1\}listen.owner = .*|listen.owner = $USER|" \
-    -e "s|^;\{0,1\}listen.group = .*|listen.group = $GROUP|" \
-    -e "s|^;\{0,1\}listen.mode = .*|listen.mode = 0600|"
-  # Per-version error log: a root-owned shared php-fpm.log from another version
-  # makes launchd fail this service with status 78 before php-fpm even starts.
-  sed_file "$FPM_CONF" -e "s|^;\{0,1\}error_log = .*|error_log = $BREW/var/log/php-fpm-${PHP_VERSION}.log|"
-  touch "$BREW/var/log/php-error.log"
-  ok "php-fpm ($PHP_VERSION) on unix socket, errors to $BREW/var/log/php-error.log"
-else
-  die "php-fpm pool config not found at $FPM_POOL"
+  dry "point $FPM_POOL at $BREW/var/run/php${PHPSHORT}-fpm.sock (mode 0600, owner $USER), backing up the original"
+  dry "write zz-error-log.ini (errors, 512M memory, 512M uploads, 300s) and zz-mailpit.ini into EVERY installed PHP's conf.d; disable Valet/Herd pools"
+  dry "restart the php@ versions that serve sites"
 fi
 
 if [[ "$WITH_MYSQL" == "1" ]]; then
-  if is_dry; then dry "write $BREW/etc/my.cnf (development tuning)"; else
-    # Replace only Homebrew's stock file (bind-address lines and comments) or
-    # a missing one. A my.cnf with the user's own port, datadir or sql_mode is
-    # left alone; and so is ours from an earlier run, which may carry a
-    # `devstack mysql perf` choice.
-    MYCNF="$BREW/etc/my.cnf"
-    if [[ -f "$MYCNF" ]] && grep -q 'tuned for a local development machine' "$MYCNF"; then
-      ok "mysql (already tuned — kept as is)"
-    elif [[ ! -f "$MYCNF" ]] || ! grep -vE '^[[:space:]]*(#.*|\[mysqld\]|(mysqlx-)?bind-address[[:space:]]*=[[:space:]]*127\.0\.0\.1)?[[:space:]]*$' "$MYCNF" | grep -q .; then
-      tmp="$(mktemp)"; cp "$SCRIPT_DIR/config/my.cnf.template" "$tmp"; chmod 644 "$tmp"
-      install_file "$tmp" "$MYCNF"
-      ok "mysql (tuned for development)"
-    else
-      warn "kept your own $MYCNF — the stack's laptop tuning is in config/my.cnf.template if you want it"
-    fi
+  # Replace only Homebrew's stock file (bind-address lines and comments) or
+  # a missing one. A my.cnf with the user's own port, datadir or sql_mode is
+  # left alone; and so is ours from an earlier run, which may carry a
+  # `devstack mysql perf` choice.
+  MYCNF="$BREW/etc/my.cnf"
+  if [[ -f "$MYCNF" ]] && grep -q 'tuned for a local development machine' "$MYCNF"; then
+    ok "mysql (already tuned — kept as is)"
+  elif [[ ! -f "$MYCNF" ]] || ! grep -vE '^[[:space:]]*(#.*|\[mysqld\]|(mysqlx-)?bind-address[[:space:]]*=[[:space:]]*127\.0\.0\.1)?[[:space:]]*$' "$MYCNF" | grep -q .; then
+    # MariaDB has no X Protocol and refuses to start on the mysqlx line.
+    tmp="$(mktemp)"
+    if [[ "${EXISTING_MYSQL:-mysql}" == mariadb* ]]; then grep -v '^mysqlx' "$SCRIPT_DIR/config/my.cnf.template" > "$tmp"
+    else cp "$SCRIPT_DIR/config/my.cnf.template" "$tmp"; fi
+    chmod 644 "$tmp"
+    install_file "$tmp" "$MYCNF"
+    is_dry || ok "mysql (tuned for development)"
+  else
+    warn "kept your own $MYCNF — the stack's laptop tuning is in config/my.cnf.template if you want it"
   fi
 fi
 
 if [[ "$WITH_PHPMYADMIN" == "1" ]]; then
   if is_dry; then
-    dry "write $BREW/etc/phpmyadmin.config.inc.php with a fresh 32-char blowfish_secret"
-    dry "symlink $SITES_DIR/phpmyadmin -> $BREW/share/phpmyadmin"
+    if grep -qE "blowfish_secret'\] = '[A-Za-z0-9]{32}'" "$BREW/etc/phpmyadmin.config.inc.php" 2>/dev/null; then
+      dry "refresh $BREW/etc/phpmyadmin.config.inc.php if the template changed, keeping its blowfish_secret"
+    else
+      dry "write $BREW/etc/phpmyadmin.config.inc.php with a fresh 32-char blowfish_secret"
+    fi
+    [[ -L "$SITES_DIR/phpmyadmin" ]] || dry "symlink $SITES_DIR/phpmyadmin -> $BREW/share/phpmyadmin"
   else
   # Pipe-free: `tr | head -c` SIGPIPEs tr, which `set -o pipefail` turns into
   # an abort. Intermittent, so it would have looked like a flaky installer.
@@ -314,16 +331,17 @@ if [[ "$WITH_PHPMYADMIN" == "1" ]]; then
 fi
 
 if [[ "$WITH_ADMINER" == "1" ]]; then
-  if is_dry; then
+  if [[ -f "$SITES_DIR/adminer/index.php" && ! -f "$SITES_DIR/adminer/.brew-dev-stack" ]]; then
+    # The same rule uninstall uses: only a marked folder is the stack's.
+    warn "$SITES_DIR/adminer is not marked as the stack's — left alone (to let the stack update and later remove it: touch $SITES_DIR/adminer/.brew-dev-stack)"
+  elif is_dry; then
     dry "download Adminer to $SITES_DIR/adminer/index.php"
   else
-    if [[ -f "$SITES_DIR/adminer/index.php" && ! -f "$SITES_DIR/adminer/.brew-dev-stack" ]]; then
-      warn "$SITES_DIR/adminer is your own — left alone"
-    else
+    {
       SITES_DIR="$SITES_DIR" TLD="$TLD" "$SCRIPT_DIR/bin/devstack" install adminer >/dev/null 2>&1 \
         && ok "adminer → https://adminer.$TLD" \
         || warn "adminer install failed — run: bin/devstack install adminer"
-    fi
+    }
   fi
 fi
 
@@ -351,10 +369,24 @@ else
   ok "settings recorded in $CFG"
 fi
 
+# A TLD change leaves the old one's resolver rule and certificate behind.
+# Only after the new TLD is recorded: a run that failed earlier would
+# otherwise have deleted the certificate the recorded TLD still uses.
+if [[ -n "$OLD_TLD" && "$OLD_TLD" != "$TLD" ]]; then
+  if is_dry; then dry "remove the .$OLD_TLD dnsmasq rule and certificate"
+  else
+    rm -f "$BREW/etc/dnsmasq.d/${OLD_TLD}-tld.conf" "$BREW/etc/nginx/certs/local-${OLD_TLD}.pem" "$BREW/etc/nginx/certs/local-${OLD_TLD}-key.pem"
+    ok "removed the .$OLD_TLD dnsmasq rule and certificate"
+  fi
+  [[ -f "/etc/resolver/$OLD_TLD" ]] && warn "remove the old resolver yourself:  sudo rm /etc/resolver/$OLD_TLD"
+fi
+
 # Every installed PHP version gets the stack's conf.d (mail catcher, limits,
 # error log) and the version that serves sites gets its socket and restart.
 # One implementation, in devstack, rather than a copy here that drifts.
-if ! is_dry; then
+if is_dry; then
+  dry "link the cli php to php@$PHP_VERSION (brew unlink php; brew link --overwrite --force php@$PHP_VERSION)"
+else
   SITES_DIR="$SITES_DIR" TLD="$TLD" PHP_VERSION="$PHP_VERSION" "$SCRIPT_DIR/bin/devstack" php sync \
     | sed 's/^  //' | while IFS= read -r line; do info "$line"; done
   # The CLI follows the serving version; Homebrew links its newest `php` when
@@ -366,7 +398,11 @@ fi
 
 if [[ "$WITH_MAILPIT" == "1" ]]; then
   if is_dry; then
-    dry "install Mailpit, route php mail() to it, serve https://mailpit.$TLD"
+    if [[ -f "$HOME/Library/LaunchAgents/dev.brewdevstack.mailpit.plist" ]]; then
+      dry "refresh Mailpit's agent and vhost, and route every PHP's mail() to it"
+    else
+      dry "install Mailpit, route php mail() to it, serve https://mailpit.$TLD"
+    fi
   else
     SITES_DIR="$SITES_DIR" TLD="$TLD" "$SCRIPT_DIR/bin/devstack" install mailpit >/dev/null 2>&1 \
       && ok "mailpit → https://mailpit.$TLD" \
@@ -378,7 +414,7 @@ fi
 # Homebrew user) rather than a copy, so a git pull updates the command. The
 # script resolves its own symlink, so it still finds its siblings.
 if is_dry; then
-  dry "symlink $BREW/bin/devstack -> $SCRIPT_DIR/bin/devstack"
+  [[ "$(readlink "$BREW/bin/devstack" 2>/dev/null)" == "$SCRIPT_DIR/bin/devstack" ]] || dry "symlink $BREW/bin/devstack -> $SCRIPT_DIR/bin/devstack"
 else
   ln -sfn "$SCRIPT_DIR/bin/devstack" "$BREW/bin/devstack"
   ok "devstack on PATH ($BREW/bin/devstack)"
@@ -388,7 +424,7 @@ fi
 # CLI it reports on. A symlink means the existing wildcard vhost picks it up
 # with no extra nginx config.
 if is_dry; then
-  dry "symlink $SITES_DIR/devstack -> $SCRIPT_DIR/web  (dashboard at https://devstack.$TLD)"
+  [[ "$(readlink "$SITES_DIR/devstack" 2>/dev/null)" == "$SCRIPT_DIR/web" ]] || dry "symlink $SITES_DIR/devstack -> $SCRIPT_DIR/web  (dashboard at https://devstack.$TLD)"
 else
   if [[ -e "$SITES_DIR/devstack" && ! -L "$SITES_DIR/devstack" ]]; then
     warn "$SITES_DIR/devstack exists and is not the stack's link — dashboard not linked"
@@ -422,17 +458,21 @@ cat <<EOF
        sudo mkdir -p /etc/resolver
        echo "nameserver 127.0.0.1" | sudo tee /etc/resolver/$TLD >/dev/null
 
-  3. Start the services (nginx and dnsmasq bind privileged ports, so root):
-       brew services start php@$PHP_VERSION
-       sudo brew services start dnsmasq
-       sudo brew services start nginx
-$([[ "$WITH_MYSQL" == "1" ]] && echo "       brew services start mysql")
+  3. Start the services — or restart them, so ones already running pick up
+     the new configuration (nginx and dnsmasq bind privileged ports, so root):
+       brew services restart php@$PHP_VERSION
+       sudo brew services restart dnsmasq
+       sudo brew services restart nginx
+$([[ "$WITH_MYSQL" == "1" ]] && echo "       brew services restart ${EXISTING_MYSQL:-mysql}")$([[ "$WITH_POSTGRES" == "1" ]] && printf '\n       devstack install postgres     (starts postgresql@%s and checks it answers)' "$PG_VERSION")
+
+  4. Your name and email for new WordPress admins (once):
+       devstack config
 
   Then open the dashboard:
        open https://devstack.$TLD
 
   And create a project:
-       mkdir -p $SITES_DIR/hello && echo '<?php phpinfo();' > $SITES_DIR/hello/index.php
+       mkdir -p "$SITES_DIR/hello" && echo '<?php phpinfo();' > "$SITES_DIR/hello/index.php"
        devstack reload
        open https://hello.$TLD
 

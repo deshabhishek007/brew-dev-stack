@@ -31,9 +31,19 @@ const HEALTH_BUDGET = 4.0;
 /** Sites that are this stack's own tooling, not your projects. */
 const STACK_SITES = ['devstack', 'adminer', 'phpmyadmin', 'mailpit'];
 
-// php-fpm runs with no PATH, so `brew --prefix` cannot be found; look for it.
-$BREW = is_executable('/opt/homebrew/bin/brew') ? '/opt/homebrew'
-      : (is_executable('/usr/local/bin/brew') ? '/usr/local' : '/opt/homebrew');
+// php-fpm runs with no PATH, so `brew --prefix` cannot be found; look for it:
+// an explicit HOMEBREW_PREFIX, then the prefix this PHP was installed under,
+// then /opt/homebrew, then /usr/local.
+$BREW = (function (): string {
+    $env = rtrim((string) getenv('HOMEBREW_PREFIX'), '/');
+    if ($env !== '' && is_executable("$env/bin/brew")) return $env;
+    $php = (string) realpath(PHP_BINARY);
+    foreach (['/opt/homebrew', '/usr/local'] as $p) {
+        if (str_starts_with($php, "$p/") && is_executable("$p/bin/brew")) return $p;
+    }
+    return is_executable('/opt/homebrew/bin/brew') ? '/opt/homebrew'
+         : (is_executable('/usr/local/bin/brew') ? '/usr/local' : '/opt/homebrew');
+})();
 
 function home_dir(): string
 {
@@ -124,8 +134,10 @@ function config_value(string $key): string
     $f = "$base/brew-dev-stack/config";
     if (!is_file($f) || !is_readable($f)) return '';
     $val = '';
+    // KEY=value, KEY="value" or KEY='value', optionally followed by " # comment".
+    $re = '/^\s*(?:export\s+)?' . preg_quote($key, '/') . '=(?:"([^"]*)"|\'([^\']*)\'|([^\s\'"]*))(?:\s+#.*)?\s*$/';
     foreach (file($f, FILE_IGNORE_NEW_LINES) ?: [] as $line) {   // last one wins, as in sh
-        if (preg_match('/^\s*(?:export\s+)?' . preg_quote($key, '/') . '=("?)([^"]*)\1\s*$/', $line, $m)) $val = $m[2];
+        if (preg_match($re, $line, $m)) $val = ($m[1] ?? '') . ($m[2] ?? '') . ($m[3] ?? '');
     }
     return $val;
 }
@@ -150,6 +162,8 @@ function live_tunnel(string $brew, string $sitesDir): ?array
     if (trim(shell_exec("pgrep -f '[c]loudflared tunnel' 2>/dev/null") ?: '') === '') return null;
 
     $url = null;
+    // site, url, pid — one per line (written by `devstack tunnel`)
+    $state = @file("$brew/var/run/devstack-tunnel", FILE_IGNORE_NEW_LINES) ?: [];
     // cloudflared serves the quick tunnel hostname on its metrics port.
     $ch = curl_init('http://127.0.0.1:20241/quicktunnel');
     curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 1]);
@@ -158,12 +172,12 @@ function live_tunnel(string $brew, string $sitesDir): ?array
         $url = 'https://' . $d['hostname'];
     }
     if ($url === null) {                       // fall back to what the tunnel wrote
-        $state = @file("$brew/var/run/devstack-tunnel", FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [];
-        $url = $state[1] ?? null;
+        $url = trim($state[1] ?? '') ?: null;
     }
 
-    $site = null;
-    $target = @file_get_contents("$brew/etc/nginx/tunnel-target.conf") ?: '';
+    // `devstack tunnel` writes the site name on the first line.
+    $site = trim($state[0] ?? '') ?: null;
+    $target = $site === null ? (@file_get_contents("$brew/etc/nginx/tunnel-target.conf") ?: '') : '';
     if (preg_match('~set \$t_root "([^"]+)"~', $target, $m) && !str_contains($m[1], '/var/empty')) {
         // The root is the project or its public/ or web/ docroot.
         $root = preg_replace('~/(public|web)$~', '', rtrim($m[1], '/'));
@@ -375,14 +389,13 @@ function services(string $brew): array
     return $out;
 }
 
-/** PHP errors in the last 24h, counted per site from the paths in the log. */
-function site_errors(string $brew, string $sitesDir): array
+/** Messages of PHP errors of $types logged in the last 24h, from the last $bytes of $f. */
+function recent_errors(string $f, int $bytes, string $types): array
 {
-    $f = "$brew/var/log/php-error.log";
-    if (!is_file($f)) return [];
+    if (!is_file($f) || !is_readable($f)) return [];
     $fh = fopen($f, 'r');
     if (!$fh) return [];
-    fseek($fh, max(0, filesize($f) - 65536));
+    fseek($fh, max(0, filesize($f) - $bytes));
     $tail = (string) stream_get_contents($fh);
     fclose($fh);
 
@@ -390,13 +403,41 @@ function site_errors(string $brew, string $sitesDir): array
     $out = [];
     foreach (explode("\n", $tail) as $line) {
         if (!preg_match('~^\[(\d{2}-[A-Za-z]{3}-\d{4} \d{2}:\d{2}:\d{2})[^\]]*\]\s*(.*)$~', $line, $m)) continue;
-        if (!preg_match('~^PHP (Warning|Fatal error|Parse error|Recoverable error):~', $m[2])) continue;
+        if (!preg_match('~^PHP (' . $types . '):~', $m[2])) continue;
         $ts = strtotime(str_replace('-', ' ', $m[1]));
         if ($ts === false || $ts < $cut) continue;
-        if (preg_match('~' . preg_quote(rtrim($sitesDir, '/') . '/', '~') . '([^/\s]+)/~', $m[2], $sm)) {
+        $out[] = $m[2];
+    }
+    return $out;
+}
+
+/**
+ * PHP errors in the last 24h per site: from the paths in php-error.log, plus
+ * each WordPress site's own debug.log (WP_DEBUG_LOG), whose counts are cached.
+ */
+function site_errors(string $brew, string $sitesDir, array $sites): array
+{
+    $out = [];
+    foreach (recent_errors("$brew/var/log/php-error.log", 65536, 'Warning|Fatal error|Parse error|Recoverable error') as $msg) {
+        if (preg_match('~' . preg_quote(rtrim($sitesDir, '/') . '/', '~') . '([^/\s]+)/~', $msg, $sm)) {
             $out[$sm[1]] = ($out[$sm[1]] ?? 0) + 1;
         }
     }
+
+    $wp = json_decode((string) cache_read('wp-errors.json', CACHE_TTL), true);
+    if (!is_array($wp)) {
+        $wp = [];
+        foreach ($sites as $s) {
+            $path = rtrim((string) ($s['path'] ?? ''), '/');
+            if ($path === '') continue;
+            foreach (["$path/wp-content/debug.log", "$path/web/app/debug.log"] as $f) {   // plain, Bedrock
+                $n = count(recent_errors($f, 262144, 'Fatal error|Parse error|Warning|Notice|Deprecated'));
+                if ($n) $wp[$s['name']] = ($wp[$s['name']] ?? 0) + $n;
+            }
+        }
+        cache_write('wp-errors.json', (string) json_encode($wp));
+    }
+    foreach ($wp as $name => $n) $out[$name] = ($out[$name] ?? 0) + (int) $n;
     return $out;
 }
 
@@ -458,9 +499,9 @@ $logs = [
     'access' => ['nginx access', "$BREW/var/log/nginx/$tld-access.log"],
     'fpm'    => ['php-fpm',      "$BREW/var/log/php-fpm-" . $defaultPhp . ".log"],
 ];
-$logKey  = isset($_GET['log']) && isset($logs[$_GET['log']]) ? $_GET['log'] : 'php';
+$logKey  = is_string($_GET['log'] ?? null) && isset($logs[$_GET['log']]) ? $_GET['log'] : 'php';
 $logRows = log_tail($logs[$logKey][1]);
-$siteErrs = site_errors($BREW, $sitesDir);
+$siteErrs = site_errors($BREW, $sitesDir, $sites);
 $mail     = mail_count();
 $wk       = workers();
 // A fault is no connection, a TLS failure or a server error. 401/403 are
@@ -489,13 +530,13 @@ $tools = [
 ];
 
 $layers = [
-    ['DNS',      'dnsmasq',            "Answers *.$tld as 127.0.0.1", "/etc/dnsmasq.d/$tld-tld.conf"],
-    ['Web',      'nginx',              'One vhost serves every site', '/etc/nginx/servers/local-dev.conf'],
-    ['PHP',      'php-fpm',            'Per-version unix sockets',    '/etc/nginx/php-versions.map'],
-    ['TLS',      'mkcert',             'One cert, one SAN per site',  "/etc/nginx/certs/local-$tld.pem"],
-    ['Database', 'mysql, postgresql',  'Tuned for a laptop',          '/etc/my.cnf'],
-    ['Mail',     'mailpit',            'sendmail_path is redirected', '/etc/php/*/conf.d/zz-mailpit.ini'],
-    ['Tunnel',   'cloudflared',        'On demand, for webhooks',     '/etc/nginx/servers/zz-tunnel.conf'],
+    ['DNS',      'dnsmasq',            "Answers *.$tld as 127.0.0.1", "$BREW/etc/dnsmasq.d/$tld-tld.conf"],
+    ['Web',      'nginx',              'One vhost serves every site', "$BREW/etc/nginx/servers/local-dev.conf"],
+    ['PHP',      'php-fpm',            'Per-version unix sockets',    "$BREW/etc/nginx/php-versions.map"],
+    ['TLS',      'mkcert',             'One cert, one SAN per site',  "$BREW/etc/nginx/certs/local-$tld.pem"],
+    ['Database', 'mysql, postgresql',  'Tuned for a laptop',          "$BREW/etc/my.cnf"],
+    ['Mail',     'mailpit',            'sendmail_path is redirected', "$BREW/etc/php/*/conf.d/zz-mailpit.ini"],
+    ['Tunnel',   'cloudflared',        'On demand, for webhooks',     "$BREW/etc/nginx/servers/zz-tunnel.conf"],
 ];
 
 $notes = [

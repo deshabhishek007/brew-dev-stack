@@ -97,10 +97,15 @@ display_errors = On
 display_startup_errors = On
 error_reporting = E_ALL
 memory_limit = 512M
-; nginx accepts 128M per request; PHP's stock 2M/8M would reject media
-; uploads, plugin zips and database imports long before that.
-upload_max_filesize = 128M
-post_max_size = 128M
+; nginx accepts 520M per request; PHP's stock 2M/8M would reject media
+; uploads, plugin zips and database imports long before that. post_max_size
+; is larger than the file limit: a request carries form fields around the file.
+upload_max_filesize = 512M
+post_max_size = 520M
+; Imports and migrations run for minutes (nginx waits 300s); big WordPress
+; menus and option pages post more than the stock 1000 fields.
+max_execution_time = 300
+max_input_vars = 5000
 CONFEOF
   if [[ -x "$BREW/opt/mailpit/bin/mailpit" ]]; then
     cat > "$dir/zz-mailpit.ini" <<CONFEOF
@@ -138,7 +143,7 @@ Sites
   creds <name>                                 show a site's database credentials
   tunnel <name>                                expose a site publicly for webhook testing
   queue <name> [on|off]                        Laravel queue:work as a managed worker
-  schedule <name> [on|off]                     Laravel schedule:run every minute
+  schedule <name> [on|off]                     Laravel schedule:work as a managed worker
 
 Stack
   status                    what is running and listening
@@ -196,9 +201,12 @@ cmd_status() {
 
   echo
   echo "Listeners"
-  local listen; listen="$(out_of lsof -nP -iTCP:80 -iTCP:443 -sTCP:LISTEN | awk '/LISTEN/{print "  "$1, $9}' | sort -u)"
-  # nginx runs as root, so lsof without sudo may not see its sockets.
-  [[ -n "$listen" ]] && echo "$listen" || echo "  (none visible without sudo — nginx runs as root)"
+  # lsof without root cannot see root's sockets (nginx), so probe the ports.
+  local port
+  for port in 80 443; do
+    if nc -z -G1 127.0.0.1 "$port" >/dev/null 2>&1; then ok "127.0.0.1:$port accepting connections"
+    else bad "nothing listens on 127.0.0.1:$port"; fi
+  done
 
   echo
   echo "PHP sockets"
@@ -236,7 +244,8 @@ cmd_reload() {
 cmd_logs() {
   local what="${1:-}"
   case "$what" in
-    nginx|"")  echo "→ nginx errors (ctrl-c to stop)"; tail -f "$BREW/var/log/nginx/${TLD}-error.log" ;;
+    # error.log has what is not about one request: startup, [emerg], reloads.
+    nginx|"")  echo "→ nginx errors (ctrl-c to stop)"; tail -f "$BREW/var/log/nginx/${TLD}-error.log" "$BREW/var/log/nginx/error.log" ;;
     access)    echo "→ nginx access";  tail -f "$BREW/var/log/nginx/${TLD}-access.log" ;;
     php)       echo "→ php errors";    tail -f "$BREW/var/log/php-error.log" ;;
     fpm)       local fv; fv="$(php_default_version)"
@@ -244,12 +253,15 @@ cmd_logs() {
     all)       echo "→ nginx + php together"
                tail -f "$BREW/var/log/nginx/${TLD}-error.log" "$BREW/var/log/php-error.log" ;;
     *)
-      # A site name: WordPress writes its own debug.log when WP_DEBUG_LOG is on.
-      local wp="$SITES_DIR/$what/wp-content/debug.log"
-      if [[ -f "$wp" ]]; then echo "→ $what WordPress debug.log"; tail -f "$wp"
-      elif [[ -d "$SITES_DIR/$what" ]]; then
-        bad "No debug.log for $what yet (WordPress creates it on the first logged error)"
-        echo "       Laravel: tail -f $SITES_DIR/$what/storage/logs/laravel.log"
+      # A site name: WordPress writes its own debug.log when WP_DEBUG_LOG is
+      # on (Bedrock under web/app), Laravel its storage/logs/laravel.log.
+      local f
+      for f in "$SITES_DIR/$what/wp-content/debug.log" "$SITES_DIR/$what/web/app/debug.log" \
+               "$SITES_DIR/$what/storage/logs/laravel.log"; do
+        [[ -f "$f" ]] && { echo "→ $what ${f#"$SITES_DIR/$what/"}"; tail -f "$f"; return; }
+      done
+      if [[ -d "$SITES_DIR/$what" ]]; then
+        bad "No log for $what yet (WordPress creates debug.log on the first logged error)"
         exit 1
       else bad "Unknown log '$what'. Use: nginx, access, php, fpm, all, or a site name"; exit 1; fi ;;
   esac
@@ -285,6 +297,17 @@ cmd_doctor() {
     if grep -q "DNS:\*\.$TLD" <<<"$(out_of openssl x509 -in "$cert" -noout -ext subjectAltName)"; then
       bad "certificate uses a *.$TLD wildcard — clients reject wildcards directly under a TLD"
     fi
+    # mkcert certificates last about two years; a new `mkcert -install` (new
+    # machine, CA rotated) leaves an old one signed by a CA nobody trusts.
+    if ! openssl x509 -in "$cert" -noout -checkend 0 >/dev/null 2>&1; then
+      bad "certificate has expired — run: devstack reload"
+    elif ! openssl x509 -in "$cert" -noout -checkend 2592000 >/dev/null 2>&1; then
+      warn "certificate expires within 30 days — run: devstack reload"
+    fi
+    local caroot; caroot="$(out_of env -u JAVA_HOME mkcert -CAROOT)"
+    if [[ -f "$caroot/rootCA.pem" ]] && ! openssl verify -CAfile "$caroot/rootCA.pem" "$cert" >/dev/null 2>&1; then
+      bad "certificate is not signed by the current mkcert CA — run: devstack reload"
+    fi
   else
     bad "certificate missing — run site-cert-regen"
   fi
@@ -295,7 +318,15 @@ cmd_doctor() {
     bad "$shared is not writable by you — php-fpm may fail to start (status 78)"
   fi
 
-  grep -q 'syntax is ok' <<<"$(nginx -t 2>&1 || true)" && ok "nginx config syntax ok" \
+  # As you, `nginx -t` stops at root's pid file before it reports the syntax,
+  # and logs [emerg] into the real error log each time. Test a copy that
+  # differs only in its pid path, with the startup log sent nowhere.
+  local ntest="$BREW/etc/nginx/.devstack-nginx-test.conf" nout=""
+  if sed -E "s|^pid .*|pid ${TMPDIR:-/tmp}/devstack-nginx-test.pid;|" "$BREW/etc/nginx/nginx.conf" > "$ntest" 2>/dev/null; then
+    nout="$(nginx -t -e /dev/null -c "$ntest" 2>&1 || true)"
+  fi
+  rm -f "$ntest"
+  grep -q 'syntax is ok' <<<"$nout" && ok "nginx config syntax ok" \
     || warn "run 'sudo nginx -t' for a full config check"
 
   # Mail: the failure mode here is silent real delivery, so check it for every
@@ -346,6 +377,16 @@ cmd_doctor() {
     ok "cli php matches the served default ($def)"
   fi
 
+  # A version nginx routes to must exist: `brew upgrade` moving the unversioned
+  # php to a new minor, or uninstalling a php@ a site is pinned to, gives 502s.
+  while IFS= read -r v; do
+    if [[ ! -x "$(php_bin "$v")" ]]; then
+      bad "PHP $v serves sites but php@$v is not installed — brew install php@$v && devstack php sync, or re-pin those sites"
+    elif [[ ! -S "$(php_sock "$v")" ]]; then
+      bad "PHP $v serves sites but its socket is missing — brew services restart php@$v"
+    fi
+  done < <(php_versions_in_use)
+
   # A version Homebrew added after install has no stack configuration at all.
   local missing_conf=""
   while IFS= read -r v; do
@@ -367,7 +408,7 @@ cmd_doctor() {
   # Databases the stack creates sites in.
   if command -v mysql >/dev/null 2>&1; then
     mysql_root -N -e "SELECT 1" >/dev/null 2>&1 && ok "MySQL accepts ${DB_ADMIN_USER:-root} on 127.0.0.1" \
-      || warn "cannot connect to MySQL as ${DB_ADMIN_USER:-root} — start it (brew services start mysql) or set DB_ADMIN_USER / DB_ADMIN_PASS in $CONFIG_FILE"
+      || warn "cannot connect to MySQL as ${DB_ADMIN_USER:-root} — start it (brew services start $(mysql_formula | grep . || echo mysql)) or set DB_ADMIN_USER / DB_ADMIN_PASS in $CONFIG_FILE"
   fi
 
   # Tools this stack replaces still running or configured — they hold the same
@@ -375,6 +416,39 @@ cmd_doctor() {
   [[ -d "$HOME/.config/valet" ]] && warn "Laravel Valet is still configured (~/.config/valet) — run 'valet uninstall --force' if you no longer use it"
   pgrep -qf '/Applications/Herd.app' && warn "Herd is running — it binds the same ports (80, 443, 53); quit it"
   pgrep -qf '/Applications/MAMP' && warn "MAMP is running — it may hold ports 80/443/3306"
+
+  # Paths that point into this repository break silently when it moves.
+  local link moved=""
+  for link in "$BREW/bin/devstack" "$SITES_DIR/devstack"; do
+    [[ -L "$link" && ! -e "$link" ]] && moved+=" $link"
+  done
+  local prepend; prepend="$(sed -nE 's|.*auto_prepend_file=([^"]+)".*|\1|p' "$BREW/etc/nginx/servers/zz-tunnel.conf" 2>/dev/null | head -1)"
+  [[ -n "$prepend" && ! -f "$prepend" ]] && moved+=" $prepend"
+  [[ -z "$moved" ]] || bad "these point at a moved or deleted brew-dev-stack checkout:$moved — re-run install.sh from where it is now"
+
+  # A worker whose site is gone keeps relaunching every few seconds.
+  local plist wsite
+  for plist in "$HOME"/Library/LaunchAgents/dev.brewdevstack.*.plist; do
+    [[ -e "$plist" ]] || continue
+    [[ "$(basename "$plist")" == dev.brewdevstack.mailpit.plist ]] && continue
+    wsite="$(basename "$plist" .plist)"; wsite="${wsite#dev.brewdevstack.}"; wsite="${wsite%.*}"
+    [[ -d "$SITES_DIR/$wsite" ]] || bad "worker $(basename "$plist" .plist) belongs to a site that no longer exists — devstack queue $wsite off / devstack schedule $wsite off"
+  done
+
+  # macOS privacy protection blocks nginx and php-fpm from these folders.
+  case "$SITES_DIR/" in
+    "$HOME"/Documents/*|"$HOME"/Desktop/*|"$HOME"/Downloads/*)
+      warn "$SITES_DIR is in a folder macOS privacy protection guards — expect 403 / 'File not found' unless nginx and php-fpm have Full Disk Access" ;;
+  esac
+
+  # Something else on 80/443 (Apple's httpd, Docker) stops nginx binding.
+  # nc, not lsof: without root lsof cannot see other users' sockets.
+  local port
+  if ! pgrep -qf 'nginx: master'; then
+    for port in 80 443; do
+      nc -z -G1 127.0.0.1 "$port" >/dev/null 2>&1 && bad "port $port is taken by something other than nginx — sudo lsof -nP -iTCP:$port -sTCP:LISTEN"
+    done
+  fi
 
   # php-fpm reads php.ini at start; a stale worker keeps the old sendmail_path.
   local ini_age fpm_age fpm_pid
@@ -407,9 +481,16 @@ php_prepare() {
   # before any assignment takes effect, so b sees an unset a.
   local ver="$1"
   local short="${ver//./}"
-  brew list --versions "php@$ver" >/dev/null 2>&1 || { echo "Installing php@${ver}…"; brew install "php@$ver" >/dev/null; }
-  local pool="$BREW/etc/php/$ver/php-fpm.d/www.conf" conf="$BREW/etc/php/$ver/php-fpm.conf"
+  if ! brew list --versions "php@$ver" >/dev/null 2>&1; then
+    echo "Installing php@${ver}…"
+    brew install "php@$ver" >/dev/null || { bad "brew install php@$ver failed"; return 1; }
+  fi
+  local pool="$BREW/etc/php/$ver/php-fpm.d/www.conf" conf="$BREW/etc/php/$ver/php-fpm.conf" stamp
   [[ -f "$pool" ]] || { bad "no pool config at $pool"; return 1; }
+  # Keep the original before the first edit: uninstall puts it back from this.
+  stamp="$(date +%Y%m%d%H%M%S)"
+  grep -q "php${short}-fpm.sock" "$pool" || cp -p "$pool" "$pool.bak-$stamp"
+  [[ -f "$conf" ]] && { grep -q "php-fpm-${ver}.log" "$conf" || cp -p "$conf" "$conf.bak-$stamp"; }
   # Mode 0600, owner you: nginx's workers run as you (nginx.conf `user`), so
   # nothing else needs the socket. Group access would hand every account in
   # `staff` — every standard macOS user — PHP execution as you.
@@ -441,7 +522,12 @@ php_prepare() {
 # patterns, nginx config and launchd labels. A served site is a DNS label;
 # `rm` also accepts the odd directory names that already exist (dots, spaces)
 # but never a path.
-site_is_hostname() { [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]]; }
+site_is_hostname() { [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ && ${#1} -le 63 ]]; }
+# Names the stack itself uses: the map's default line, and the folders and
+# vhosts install.sh creates. A site with one of these names would be hidden by
+# them, or (`rm default`) delete the default PHP route for every site.
+STACK_RESERVED="default devstack mailpit phpmyadmin adminer"
+site_reserved() { [[ " $STACK_RESERVED " == *" $1 "* ]]; }
 site_is_dirname()  { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._\ -]*$ && "$1" != *..* ]]; }
 
 require_site() {  # require_site <name> [hostname] — exits with a message unless usable
@@ -473,6 +559,7 @@ php_map_write() {  # php_map_write <site|default> <version>
 }
 
 php_map_remove() {  # drop a site's override
+  [[ "$1" != default ]] || return 1   # the route every unpinned site uses
   [[ -f "$PHPMAP" ]] || return 0
   local tmp; tmp="$(mktemp)"
   awk -v k="$1" '$1 != k' "$PHPMAP" > "$tmp"
@@ -587,7 +674,7 @@ cmd_mysql_perf() {
   grep -qE '^\s*performance_schema\s*=\s*OFF' "$cnf" && state="OFF"
 
   local live=""
-  live="$(mysql -N -e "SHOW VARIABLES LIKE 'performance_schema'" 2>/dev/null | awk '{print $2}')"
+  live="$(mysql_root -N -e "SHOW VARIABLES LIKE 'performance_schema'" 2>/dev/null | awk '{print $2}')"
 
   if [[ -z "$action" ]]; then
     echo "MySQL performance_schema"
@@ -625,12 +712,14 @@ cmd_mysql_perf() {
     *) bad "Use: devstack mysql perf on|off"; exit 1 ;;
   esac
 
-  echo "Restarting MySQL…"
-  brew services restart mysql >/dev/null
+  local svc; svc="$(mysql_formula)"
+  [[ -n "$svc" ]] || { bad "no Homebrew MySQL formula found — restart your MySQL server yourself"; return 1; }
+  echo "Restarting $svc…"
+  brew services restart "$svc" >/dev/null
   # MySQL reports "started" before the socket is ready; poll rather than sleep.
-  for _ in $(seq 1 30); do mysql -N -e "SELECT 1" >/dev/null 2>&1 && break; sleep 1; done
-  if mysql -N -e "SELECT 1" >/dev/null 2>&1; then
-    ok "MySQL up (performance_schema = $(mysql -N -e "SHOW VARIABLES LIKE 'performance_schema'" 2>/dev/null | awk '{print $2}'))"
+  for _ in $(seq 1 30); do mysql_root -N -e "SELECT 1" >/dev/null 2>&1 && break; sleep 1; done
+  if mysql_root -N -e "SELECT 1" >/dev/null 2>&1; then
+    ok "MySQL up (performance_schema = $(mysql_root -N -e "SHOW VARIABLES LIKE 'performance_schema'" 2>/dev/null | awk '{print $2}'))"
     local pid; pid="$(pgrep -x mysqld | head -1)"
     [[ -n "$pid" ]] && command -v footprint >/dev/null 2>&1 && \
       echo "  memory: $(footprint -p "$pid" 2>/dev/null | grep -m1 'phys_footprint:' | grep -oE '[0-9.]+ [KMG]B')"
@@ -642,7 +731,6 @@ cmd_mysql_perf() {
 }
 
 # --- one-time onboarding ---------------------------------------------------
-CONFIG_DIR="$(dirname "$CONFIG_FILE")"
 
 # Re-read the config for the ADMIN_* / DB_ADMIN_* keys without letting it
 # override SITES_DIR, TLD or PHP_VERSION, which were already resolved as
@@ -656,12 +744,15 @@ load_config() {
 }
 
 cmd_config() {
-  if [[ "${1:-}" == "--show" ]]; then
-    [[ -f "$CONFIG_FILE" ]] || { bad "Not configured yet. Run: devstack config"; exit 1; }
-    echo "Configuration ($CONFIG_FILE)"
-    sed 's/^/  /' "$CONFIG_FILE"
-    return 0
-  fi
+  case "${1:-}" in
+    "") ;;
+    --show)
+      [[ -f "$CONFIG_FILE" ]] || { bad "Not configured yet. Run: devstack config"; exit 1; }
+      echo "Configuration ($CONFIG_FILE)"
+      sed -E 's/^(DB_ADMIN_PASS=).*/\1"********"/; s/^/  /' "$CONFIG_FILE"
+      return 0 ;;
+    *) bad "Unknown option '$1'. Use: devstack config [--show]"; exit 1 ;;
+  esac
 
   load_config
   echo "One-time setup. These become the admin account on every site you create."
@@ -680,28 +771,10 @@ cmd_config() {
   [[ "$email" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] || { bad "That does not look like an email address."; exit 1; }
   [[ "$user" =~ ^[A-Za-z0-9_.-]+$ ]] || { bad "Username: letters, digits, dot, underscore, hyphen only."; exit 1; }
 
-  mkdir -p "$CONFIG_DIR"
-  # Rewrite the whole file, carrying the stack settings through — they are
-  # written by install.sh and losing them would point the CLI at the wrong
-  # sites directory and TLD.
-  cat > "$CONFIG_FILE" <<EOF
-# brew-dev-stack configuration.
-
-# Stack layout (written by install.sh; environment variables still override).
-SITES_DIR="$SITES_DIR"
-TLD="$TLD"
-PHP_VERSION="$PHP_VERSION"
-
-# Used when creating new sites.
-ADMIN_NAME="$name"
-ADMIN_EMAIL="$email"
-ADMIN_USER="$user"
-EOF
-  # Optional MySQL admin account for creating site databases (default: root
-  # with no password, Homebrew's out-of-the-box setup). Carried through.
-  if [[ -n "${DB_ADMIN_USER:-}" ]]; then printf 'DB_ADMIN_USER="%s"\n' "$DB_ADMIN_USER" >> "$CONFIG_FILE"; fi
-  if [[ -n "${DB_ADMIN_PASS:-}" ]]; then printf 'DB_ADMIN_PASS="%s"\n' "$DB_ADMIN_PASS" >> "$CONFIG_FILE"; fi
-  chmod 600 "$CONFIG_FILE"
+  # Only these three keys change. Everything else in the file — the layout
+  # install.sh recorded, DB_ADMIN_* — stays exactly as written, so a one-off
+  # `TLD=x devstack config` cannot make an override permanent.
+  config_set ADMIN_NAME "$name" && config_set ADMIN_EMAIL "$email" && config_set ADMIN_USER "$user" || exit 1
   ok "Saved to $CONFIG_FILE"
   echo
   echo "  Create a site with:  devstack new myblog"
@@ -775,6 +848,10 @@ mysql_db_exists() {
   grep -q . <<<"$(mysql_root -N -e "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='$1'" 2>/dev/null || true)"
 }
 
+mysql_formula() {  # the Homebrew MySQL-compatible server in use: mysql, mysql@9.7, mariadb…
+  brew list --formula 2>/dev/null | grep -E '^(mysql|mariadb|percona-server)(@[0-9.]+)?$' | head -1 || true
+}
+
 mysql_root() {
   if [[ -n "${DB_ADMIN_PASS:-}" ]]; then MYSQL_PWD="$DB_ADMIN_PASS" mysql -h 127.0.0.1 -u"${DB_ADMIN_USER:-root}" "$@"
   else mysql -u"${DB_ADMIN_USER:-root}" "$@"; fi
@@ -800,11 +877,13 @@ cmd_new() {
   fi
 
   load_config
-  [[ -n "${ADMIN_EMAIL:-}" ]] || { bad "Not configured. Run:  devstack config"; exit 1; }
+  # Only WordPress needs an admin identity; Laravel and plain sites do not.
+  [[ "$type" != wordpress || -n "${ADMIN_EMAIL:-}" ]] || { bad "WordPress sites need your admin name and email first. Run:  devstack config"; exit 1; }
 
   # Must be a valid DNS label, or it cannot appear in the certificate.
-  [[ "$site" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || {
-    bad "Site name must be lowercase letters, digits and hyphens (no spaces or underscores)."; exit 1; }
+  [[ "$site" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ && ${#site} -le 63 ]] || {
+    bad "Site name must be lowercase letters, digits and hyphens, at most 63 characters (no spaces or underscores)."; exit 1; }
+  site_reserved "$site" && { bad "'$site' is reserved by the stack (${STACK_RESERVED// /, }) — pick another name."; exit 1; }
 
   case "$type" in
     wordpress) type -P wp >/dev/null || { bad "wp-cli not found:  brew install wp-cli"; exit 1; } ;;
@@ -898,6 +977,10 @@ define( 'WP_ENVIRONMENT_TYPE', 'local' );
 
 PHPEOF
 
+    # Sites sharing one Redis would otherwise read each other's object cache
+    # (same database, same wp_ prefix) — and redirect to each other's siteurl.
+    wp config set WP_CACHE_KEY_SALT "${site}:" --path="$dir" --quiet
+
     info_step "installing WordPress"
     wp core install --path="$dir" --url="$url" --title="$site" \
        --admin_user="$ADMIN_USER" --admin_password="$adminpass" --admin_email="$ADMIN_EMAIL" \
@@ -916,7 +999,11 @@ PHPEOF
     # Resolve dependencies for the PHP that will serve the site, not for
     # whichever `php` Homebrew linked last.
     local site_php; site_php="$(php_bin "$(php_default_version)")"
-    "$site_php" "$(type -P composer)" create-project laravel/laravel "$dir" --quiet --no-interaction
+    # --no-scripts: the skeleton's own post-create step migrates against its
+    # sqlite default before .env points at this site's database, leaving a
+    # stray database.sqlite. Its steps are run below, in the right order.
+    "$site_php" "$(type -P composer)" create-project laravel/laravel "$dir" --quiet --no-interaction --no-scripts
+    cp "$dir/.env.example" "$dir/.env"
 
     info_step ".env"
     # Laravel ships APP_URL and a sqlite default; point both at this stack.
@@ -947,10 +1034,16 @@ PHPEOF
     fi
 
     chmod 600 "$dir/.env"
+    (cd "$dir" && "$site_php" artisan key:generate --force --quiet)
 
     info_step "migrations"
-    (cd "$dir" && "$site_php" artisan migrate --force --quiet 2>/dev/null) \
-      && ok "migrations ran" || warn "migrations failed — run: cd $dir && php artisan migrate"
+    local mig_out
+    if mig_out="$(cd "$dir" && "$site_php" artisan migrate --force --no-interaction 2>&1)"; then
+      ok "migrations ran"
+    else
+      warn "migrations failed — run: cd $dir && php artisan migrate"
+      printf '%s\n' "$mig_out" | tail -5 | sed 's/^/      /'
+    fi
     ;;
 
   plain)
@@ -1066,7 +1159,7 @@ cmd_list() {
   done
 
   if (( JSON )); then
-    json_rows_to_array 'name,type,docroot,repo,url,path,symlink,modified' < "$rows"
+    json_rows_to_array 'name,type,docroot,repo,url,path,symlink:bool,modified:int' < "$rows"
     rm -f "$rows"; return 0
   fi
 
@@ -1098,6 +1191,7 @@ cmd_rm() {
   [[ -n "$site" ]] || { bad "Usage: devstack rm <sitename> [--keep-db] [--keep-files]"; exit 1; }
 
   site_is_dirname "$site" || { bad "'$site' is not a site name (no paths)"; exit 1; }
+  site_reserved "$site" && { bad "'$site' is the stack's own — uninstall.sh removes it"; exit 1; }
   local dir="$SITES_DIR/$site"
   [[ -e "$dir" ]] || { bad "No such site: $dir"; exit 1; }
 
@@ -1105,9 +1199,18 @@ cmd_rm() {
   # `new` generates, and the one the site's own config points at. A wp_<name>
   # database the user made themselves, for something else, is left alone.
   local db="" db_exists=0 dbengine="mysql" cand row conf_db="" unref=""
+  local conf_engine=""
   row="$(site_db_conf "$dir")"
   if [[ -n "$row" ]]; then
-    IFS="$SEP" read -r _ _ _ conf_db _ _ <<<"$row"
+    IFS="$SEP" read -r _ conf_engine _ conf_db _ _ <<<"$row"
+  fi
+  # With MySQL stopped every lookup below says "no database", and the files
+  # would go while the database and its user stay behind, unmentioned.
+  if [[ "$keep_db" == 0 && "$conf_engine" != pgsql* ]] && command -v mysql >/dev/null && \
+     ! mysql_root -N -e "SELECT 1" >/dev/null 2>&1; then
+    bad "MySQL is not reachable, so this site's database cannot be found or dropped."
+    echo "       Start it (brew services start $(mysql_formula | grep . || echo mysql)), or pass --keep-db."
+    exit 1
   fi
   while IFS= read -r cand; do
     local found=""
@@ -1122,6 +1225,21 @@ cmd_rm() {
     fi
     unref+="$cand ($found) "
   done < <(site_db_candidates "$site")
+  # foo-bar and foo_bar both map to dev_foo_bar: a copied folder points at the
+  # original's database. Never drop one that another site still uses.
+  local other shared_with=""
+  if [[ "$db_exists" == 1 ]]; then
+    for other in "$SITES_DIR"/*/; do
+      other="${other%/}"; [[ "$other" == "$dir" ]] && continue
+      row="$(site_db_conf "$other")"; [[ -n "$row" ]] || continue
+      IFS="$SEP" read -r _ _ _ cand _ _ <<<"$row"
+      [[ "$cand" == "$db" ]] && shared_with+="$(basename "$other") "
+    done
+    if [[ -n "$shared_with" ]]; then
+      warn "$db is also the database of: ${shared_with% } — it will be kept"
+      keep_db=2
+    fi
+  fi
   [[ -z "$db" ]] && db="$(site_db_name "$site")"
   # Ask MySQL which users hold grants on this database rather than recomputing
   # the name: sites made before site_db_user existed used a plain cut at 32
@@ -1148,6 +1266,10 @@ cmd_rm() {
   done
   local pinned=0
   [[ -n "$(php_site_pin "$site")" ]] && pinned=1
+  # Workers go whenever the files or the database do: a worker left running
+  # against a dropped database crash-loops.
+  local stop_workers=0
+  [[ "$keep_files" == 0 || ( "$db_exists" == 1 && "$keep_db" == 0 ) ]] && stop_workers=1
 
   echo "About to remove:"
   [[ "$keep_files" == "0" ]] && echo "  files     $dir  ($(du -sh "$dir" 2>/dev/null | cut -f1))" \
@@ -1159,15 +1281,17 @@ cmd_rm() {
     for u in $dbusers; do echo "  db user   $u@127.0.0.1"; done
     for u in $shared_users; do echo "  db user   $u@127.0.0.1 kept (also used by another database)"; done
   elif [[ "$db_exists" == "1" ]]; then
-    echo "  database  $db  kept (--keep-db)"
+    echo "  database  $db  kept ($([[ "$keep_db" == 2 ]] && echo "another site uses it" || echo "--keep-db"))"
+  elif [[ -n "$conf_db" ]]; then
+    echo "  database  $conf_db (this site's config) was not created by devstack new — kept"
   else
     echo "  database  none found that this site's config uses"
   fi
   [[ -n "$unref" ]] && echo "  database  ${unref% } exists but this site's config does not use it — kept"
-  if [[ "$keep_files" == "0" ]]; then
+  if (( stop_workers )); then
     for kind in $workers; do echo "  worker    $kind ($(worker_label "$kind" "$site"))"; done
-    (( pinned )) && echo "  php pin   $site in $(basename "$PHPMAP")"
   fi
+  [[ "$keep_files" == "0" ]] && (( pinned )) && echo "  php pin   $site in $(basename "$PHPMAP")"
 
   # Uncommitted work is the one thing that cannot be recovered afterwards.
   if git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -1184,7 +1308,7 @@ cmd_rm() {
 
   # Workers first: a running queue:work holds a database connection, and
   # Postgres refuses to drop a database that is in use.
-  if [[ "$keep_files" == "0" ]]; then
+  if (( stop_workers )); then
     for kind in $workers; do
       launchctl bootout "gui/$(id -u)/$(worker_label "$kind" "$site")" 2>/dev/null || true
       rm -f "$HOME/Library/LaunchAgents/$(worker_label "$kind" "$site").plist"
@@ -1217,8 +1341,15 @@ cmd_rm() {
 }
 
 # --- adminer (MySQL + PostgreSQL + SQLite in one PHP file) -----------------
+# A pinned release, checked against the SHA-256 GitHub publishes for it:
+# "latest.php" would serve whatever the download host hands out that day.
+# To update: gh api repos/vrana/adminer/releases/latest (tag and asset digest).
+ADMINER_VERSION="6.3.1"
+ADMINER_SHA256="a9aed04e4e68c4e46283804a69ee70cad4fbf23203b46470b760868b2fd9bd76"
+
 cmd_adminer() {
-  local dir="$SITES_DIR/adminer" url="https://www.adminer.org/latest.php"
+  local dir="$SITES_DIR/adminer"
+  local url="https://github.com/vrana/adminer/releases/download/v$ADMINER_VERSION/adminer-$ADMINER_VERSION.php"
   local tmp; tmp="$(mktemp -t adminer)"
 
   echo "Adminer — one PHP file, administers MySQL, PostgreSQL and SQLite."
@@ -1235,18 +1366,18 @@ cmd_adminer() {
   if ! curl -fsSL --max-time 60 -o "$tmp" "$url"; then
     rm -f "$tmp"; bad "Download failed."; exit 1
   fi
-  # A truncated download or an error page would otherwise be served as a site.
-  if ! grep -q '<?php' <<<"$(head -c 20 "$tmp" 2>/dev/null || true)"; then
-    rm -f "$tmp"; bad "Downloaded file is not PHP — refusing to install it."; exit 1
+  # A truncated download, an error page or a tampered file is never served.
+  local sum; sum="$(shasum -a 256 "$tmp" | awk '{print $1}')"
+  if [[ "$sum" != "$ADMINER_SHA256" ]]; then
+    rm -f "$tmp"; bad "Adminer $ADMINER_VERSION does not match its published SHA-256 — refusing to install it."; exit 1
   fi
   local size; size="$(wc -c < "$tmp" | tr -d ' ')"
-  (( size > 100000 )) || { rm -f "$tmp"; bad "File is only ${size}B — suspiciously small."; exit 1; }
 
   mkdir -p "$dir"
   mv "$tmp" "$dir/index.php"
   chmod 644 "$dir/index.php"
   echo "Installed by brew-dev-stack (devstack install adminer); uninstall.sh removes this directory." > "$dir/.brew-dev-stack"
-  ok "installed ($(( size / 1024 )) KB)"
+  ok "Adminer $ADMINER_VERSION installed ($(( size / 1024 )) KB, checksum verified)"
 
   SITES_DIR="$SITES_DIR" TLD="$TLD" "$BIN_DIR/site-cert-regen" >/dev/null 2>&1 \
     && ok "certificate now covers adminer.$TLD" || warn "run site-cert-regen"
@@ -1403,14 +1534,16 @@ zend_extension = "$extdir/xdebug.so"
 ; noticeably, so trigger it per request instead:
 ;   browser  — an Xdebug helper extension, or ?XDEBUG_TRIGGER=1
 ;   cli      — XDEBUG_TRIGGER=1 php script.php
-xdebug.mode = debug,develop
+; debug alone costs almost nothing until triggered. Add develop
+; (xdebug.mode = debug,develop) for readable stack traces and var_dump —
+; it runs on every request and wp-cli call, which you will notice.
+xdebug.mode = debug
 xdebug.start_with_request = trigger
 xdebug.client_host = 127.0.0.1
 xdebug.client_port = 9003
 xdebug.idekey = VSCODE
 xdebug.log_level = 0
 
-; develop mode gives readable stack traces and var_dump output.
 xdebug.max_nesting_level = 512
 
 ; Profiling and coverage are opt-in via mode; uncomment when needed.
@@ -1497,7 +1630,11 @@ cmd_install_redis() {
     CACHE_STORE=redis   SESSION_DRIVER=redis   QUEUE_CONNECTION=redis
 
   WordPress: install a Redis object cache plugin; defaults (127.0.0.1:6379) work.
-  Use a different database number per site to keep them apart: REDIS_DB=0,1,2…
+  Keep sites apart, or they read each other's cache (and siteurl): sites
+  made by devstack new set WP_CACHE_KEY_SALT; for others add to wp-config.php
+    define( 'WP_CACHE_KEY_SALT', 'mysite:' );   (Redis Object Cache, and most)
+    define( 'WP_REDIS_DATABASE', 1 );           (a different number per site)
+  Laravel: REDIS_PREFIX in .env is per app by default (APP_NAME); keep APP_NAME distinct.
 
 EOF
 }
@@ -1507,14 +1644,22 @@ cmd_tunnel() {
   local site="${1:-}"
   [[ -n "$site" ]] || { bad "Usage: devstack tunnel <sitename>"; exit 1; }
   require_site "$site" hostname
+  # The stack's own tools run with no passwords (phpMyAdmin against root, the
+  # dashboard's logs): published, they hand the internet every database.
+  site_reserved "$site" && { bad "'$site' is part of the stack, not a site — it is never tunnelled"; exit 1; }
 
-  command -v cloudflared >/dev/null || { echo "Installing cloudflared…"; brew install cloudflared >/dev/null; }
+  command -v cloudflared >/dev/null || {
+    echo "Installing cloudflared (Cloudflare's tunnel client, from Homebrew)…"
+    brew install cloudflared >/dev/null || { bad "brew install cloudflared failed"; exit 1; }; }
 
   local target="$BREW/etc/nginx/tunnel-target.conf"
   [[ -f "$BREW/etc/nginx/servers/zz-tunnel.conf" ]] || {
     bad "Tunnel vhost missing — re-run install.sh, or copy config/tunnel.conf.template"; exit 1; }
   grep -q 'tunnel-prepend.php' "$BREW/etc/nginx/servers/zz-tunnel.conf" || {
     bad "Tunnel vhost is from an older version — re-run install.sh to update it"; exit 1; }
+  local prepend; prepend="$(sed -nE 's|.*auto_prepend_file=([^"]+)".*|\1|p' "$BREW/etc/nginx/servers/zz-tunnel.conf" | head -1)"
+  [[ -f "$prepend" ]] || {
+    bad "Tunnel vhost points at $prepend, which is gone (repository moved?) — re-run install.sh from its new place"; exit 1; }
 
   # One tunnel at a time: the target file and the metrics port are shared, so
   # a second one would silently re-point the first.
@@ -1547,8 +1692,13 @@ cmd_tunnel() {
     printf 'sub_filter "//%s.%s"       "//$host";\n'        "$site" "$TLD"
   } > "$BREW/etc/nginx/tunnel-subs.conf"
 
-  local appdebug=""
+  local appdebug="" wpdisplay="" wpc
   [[ -f "$SITES_DIR/$site/.env" ]] && [[ "$(env_value "$SITES_DIR/$site/.env" APP_DEBUG)" == "true" ]] && appdebug=1
+  for wpc in "$SITES_DIR/$site/wp-config.php" "$SITES_DIR/$site/web/wp-config.php"; do
+    # WP_DEBUG on with WP_DEBUG_DISPLAY unset or true prints errors in pages.
+    [[ -f "$wpc" ]] || continue
+    if [[ "$(wp_bool "$wpc" WP_DEBUG)" == true && "$(wp_bool "$wpc" WP_DEBUG_DISPLAY)" != false ]]; then wpdisplay=1; fi
+  done
 
   cat <<EOF
 
@@ -1563,6 +1713,8 @@ cmd_tunnel() {
 
 EOF
   [[ -n "$appdebug" ]] && warn "APP_DEBUG=true in $site/.env — Laravel error pages (with environment details) will be public while the tunnel is open"
+  [[ -n "$wpdisplay" ]] && warn "WP_DEBUG is on and WP_DEBUG_DISPLAY is not false — PHP errors (with file paths) will show in public pages; set WP_DEBUG_DISPLAY to false"
+  [[ -f "$SITES_DIR/$site/public/hot" ]] && warn "Vite's dev server is running (public/hot) — remote visitors cannot reach it, so pages load without CSS/JS. Stop it and run: npm run build"
   sudo nginx -s reload || { bad "reload failed"; exit 1; }
 
   # No --http-host-header: the app must see the real public hostname, otherwise
@@ -1674,11 +1826,21 @@ EOF
 worker_toggle() {  # <kind> <site> <on|off>
   local kind="$1" site="$2" action="${3:-}"
   [[ -n "$site" ]] || { bad "Usage: devstack $kind <site> [on|off]"; exit 1; }
-  require_site "$site"
   local label; label="$(worker_label "$kind" "$site")"
   local file="$HOME/Library/LaunchAgents/$label.plist"
   local log="$SITES_DIR/$site/storage/logs/devstack-$kind.log"
 
+  # Stopping must work for a site that was deleted or renamed by hand —
+  # that is exactly when a KeepAlive worker is left relaunching.
+  if [[ "$action" == off ]]; then
+    site_is_dirname "$site" || { bad "'$site' is not a site name"; exit 1; }
+    launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+    rm -f "$file"
+    ok "$kind worker stopped for $site"
+    return 0
+  fi
+
+  require_site "$site"
   [[ -f "$SITES_DIR/$site/artisan" ]] || { bad "$site is not a Laravel project (no artisan)"; exit 1; }
 
   if [[ -z "$action" ]]; then
@@ -1721,15 +1883,14 @@ worker_toggle() {  # <kind> <site> <on|off>
       if worker_running "$label"; then
         ok "$kind worker started for $site (PHP $(php_site_version "$site"))"
       else
-        bad "$kind worker for $site is not staying up (exit status $(worker_last_exit "$label")) — last log lines:"
+        bad "$kind worker for $site is not staying up (exit status $(worker_last_exit "$label")) — removed it; last log lines:"
         tail -5 "$log" 2>/dev/null | sed 's/^/    /'
+        # Left loaded, KeepAlive would relaunch it every 10s, and at every login.
+        launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+        rm -f "$file"
+        echo "  Fix the cause, then: devstack $kind $site on"
         return 1
       fi
-      ;;
-    off)
-      launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
-      rm -f "$file"
-      ok "$kind worker stopped for $site"
       ;;
     *) bad "Use: devstack $kind $site on|off"; exit 1 ;;
   esac
@@ -1743,7 +1904,9 @@ worker_last_exit() {
 }
 
 # After a PHP switch, rewrite the affected workers' plists so they run the
-# version the web now serves them with. [site] limits it to one site.
+# version the web now serves them with. [site] limits it to one site; with
+# none (the default changed), pinned sites are skipped — their PHP did not
+# change, and a restart would kill their running jobs for nothing.
 workers_refresh() {
   local only="${1:-}" plist label rest site kind
   for plist in "$HOME"/Library/LaunchAgents/dev.brewdevstack.*.plist; do
@@ -1753,6 +1916,7 @@ workers_refresh() {
     kind="${rest##*.}"; site="${rest%.*}"
     [[ "$kind" == queue || "$kind" == schedule ]] || continue
     [[ -z "$only" || "$site" == "$only" ]] || continue
+    [[ -n "$only" || -z "$(php_site_pin "$site")" ]] || continue
     if ( worker_toggle "$kind" "$site" on >/dev/null ); then ok "restarted $kind worker for $site on PHP $(php_site_version "$site")"
     else warn "could not restart $kind worker for $site — run: devstack $kind $site on"; fi
   done
@@ -1769,7 +1933,9 @@ JSON=0
 # Separator is not whitespace, so empty fields survive.
 SEP=$'\x1f'
 
-json_rows_to_array() {  # json_rows_to_array <field,field,...> < rows.tsv
+# Fields are strings unless typed: a site folder named 2024 or true must stay
+# the string "2024" / "true", or a client passing it back gets a type error.
+json_rows_to_array() {  # json_rows_to_array <field[:int|:bool],...> < rows.tsv
   php -r '
     $fields = explode(",", $argv[1]);
     $out = [];
@@ -1778,11 +1944,12 @@ json_rows_to_array() {  # json_rows_to_array <field,field,...> < rows.tsv
       if ($line === "") continue;
       $vals = explode("\x1f", $line);
       $row = [];
-      foreach ($fields as $i => $f) {
+      foreach ($fields as $i => $spec) {
+        [$f, $t] = array_pad(explode(":", $spec, 2), 2, "");
         $v = $vals[$i] ?? "";
-        if ($v === "true" || $v === "false") { $row[$f] = ($v === "true"); }
-        elseif ($v !== "" && ctype_digit($v))  { $row[$f] = (int) $v; }
-        else                                   { $row[$f] = $v; }
+        if ($t === "bool")                          { $row[$f] = ($v === "true"); }
+        elseif ($t === "int" && ctype_digit($v))    { $row[$f] = (int) $v; }
+        else                                        { $row[$f] = $v; }
       }
       $out[] = $row;
     }
@@ -1790,28 +1957,14 @@ json_rows_to_array() {  # json_rows_to_array <field,field,...> < rows.tsv
   ' -- "$1"
 }
 
-json_object() {  # json_object key value key value …
-  php -r '
-    $a = array_slice($argv, 1);
-    $o = [];
-    for ($i = 0; $i < count($a); $i += 2) {
-      $k = $a[$i]; $v = $a[$i + 1] ?? "";
-      if ($v === "true" || $v === "false") { $o[$k] = ($v === "true"); }
-      elseif ($v !== "" && ctype_digit($v))  { $o[$k] = (int) $v; }
-      elseif (str_starts_with($v, "[") || str_starts_with($v, "{")) {
-        $d = json_decode($v, true);
-        $o[$k] = $d === null ? $v : $d;      // already-encoded fragment
-      } else { $o[$k] = $v; }
-    }
-    echo json_encode($o, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES), "\n";
-  ' -- "$@"
-}
-
 # --- credentials -----------------------------------------------------------
 # Database settings a site actually uses, from its own config. Prints
 # src<SEP>engine<SEP>host<SEP>database<SEP>user<SEP>password, or nothing.
 # wp-config.php: single or double quotes, any spacing, and commented-out
 # defines ignored (a `// define('DB_NAME', …)` above the real one used to win).
+wp_bool() {  # wp_bool <file> <NAME> → true / false / nothing, for define('X', true)
+  sed -nE "s/^[[:space:]]*define[[:space:]]*\([[:space:]]*['\"]$2['\"][[:space:]]*,[[:space:]]*(true|false|TRUE|FALSE)[[:space:]]*\).*/\1/p" "$1" | tail -1 | tr 'A-Z' 'a-z'
+}
 wp_define() {  # wp_define <file> <NAME>
   sed -nE "s/^[[:space:]]*define[[:space:]]*\([[:space:]]*['\"]$2['\"][[:space:]]*,[[:space:]]*['\"]([^'\"]*)['\"].*/\1/p" "$1" | tail -1
 }
@@ -1833,8 +1986,17 @@ site_db_conf() {
       "$(wp_define "$f" DB_NAME)" "$SEP" "$(wp_define "$f" DB_USER)" "$SEP" "$(wp_define "$f" DB_PASSWORD)"
   elif [[ -f "$dir/.env" ]]; then
     f="$dir/.env"
-    printf '%s%s%s%s%s%s%s%s%s%s%s\n' ".env" "$SEP" "$(env_value "$f" DB_CONNECTION)" "$SEP" "$(env_value "$f" DB_HOST)" "$SEP" \
-      "$(env_value "$f" DB_DATABASE)" "$SEP" "$(env_value "$f" DB_USERNAME)" "$SEP" "$(env_value "$f" DB_PASSWORD)"
+    local url; url="$(env_value "$f" DATABASE_URL)"
+    if [[ -n "$(env_value "$f" DB_DATABASE)" ]]; then   # Laravel
+      printf '%s%s%s%s%s%s%s%s%s%s%s\n' ".env" "$SEP" "$(env_value "$f" DB_CONNECTION)" "$SEP" "$(env_value "$f" DB_HOST)" "$SEP" \
+        "$(env_value "$f" DB_DATABASE)" "$SEP" "$(env_value "$f" DB_USERNAME)" "$SEP" "$(env_value "$f" DB_PASSWORD)"
+    elif [[ -n "$(env_value "$f" CRAFT_DB_DATABASE)" ]]; then   # Craft CMS
+      printf '%s%s%s%s%s%s%s%s%s%s%s\n' ".env" "$SEP" "$(env_value "$f" CRAFT_DB_DRIVER)" "$SEP" "$(env_value "$f" CRAFT_DB_SERVER)" "$SEP" \
+        "$(env_value "$f" CRAFT_DB_DATABASE)" "$SEP" "$(env_value "$f" CRAFT_DB_USER)" "$SEP" "$(env_value "$f" CRAFT_DB_PASSWORD)"
+    elif [[ "$url" =~ ^([a-z0-9]+)://([^:@/]*)(:([^@/]*))?@([^:/?]+)(:[0-9]+)?/([^?]+) ]]; then   # Symfony
+      printf '%s%s%s%s%s%s%s%s%s%s%s\n' ".env (DATABASE_URL)" "$SEP" "${BASH_REMATCH[1]}" "$SEP" "${BASH_REMATCH[5]}" "$SEP" \
+        "${BASH_REMATCH[7]}" "$SEP" "${BASH_REMATCH[2]}" "$SEP" "${BASH_REMATCH[4]}"
+    fi
   elif [[ -f "$dir/README.md" ]] && grep -q '^    DB_DATABASE=' "$dir/README.md"; then
     f="$dir/README.md"
     printf '%s%s%s%s%s%s%s%s%s%s%s\n' "README.md (plain site)" "$SEP" "$(env_value "$f" DB_CONNECTION)" "$SEP" "$(env_value "$f" DB_HOST)" "$SEP" \
@@ -1892,7 +2054,8 @@ cmd_install_postgres() {
     # recent majors, and installing an old postgres walks straight into that.
     formula="postgresql@18"
     echo "Installing ${formula}…"
-    brew install "$formula" >/dev/null
+    brew install "$formula" >/dev/null || { bad "brew install $formula failed"; return 1; }
+    [[ -x "$BREW/opt/$formula/bin/psql" ]] && PATH="$PATH:$BREW/opt/$formula/bin"   # keg-only
   fi
   ok "$formula $(brew list --versions "$formula" | awk '{print $2}')"
 
@@ -1919,11 +2082,14 @@ cmd_install_pgvector() {
     # The failure without this check is nasty: brew install succeeds, and only
     # CREATE EXTENSION fails later, with nothing pointing at the version gap.
     bad "pgvector's bottle builds against PostgreSQL 17/18; you are on $major."
-    echo "       Upgrade first (dump, install postgresql@18, restore) — see the README."
+    echo "       Upgrade first:"
+    echo "         pg_dumpall -h 127.0.0.1 > ~/pg-backup.sql"
+    echo "         brew services stop postgresql@$major && brew install postgresql@18"
+    echo "         brew services start postgresql@18 && psql -h 127.0.0.1 -d postgres -f ~/pg-backup.sql"
     return 1
   fi
 
-  brew list --versions pgvector >/dev/null 2>&1 || { echo "Installing pgvector…"; brew install pgvector >/dev/null; }
+  brew list --versions pgvector >/dev/null 2>&1 || { echo "Installing pgvector…"; brew install pgvector >/dev/null || { bad "brew install pgvector failed"; return 1; }; }
   ok "pgvector $(brew list --versions pgvector | awk '{print $2}')"
 
   # Never report success on file placement alone — prove the extension loads.

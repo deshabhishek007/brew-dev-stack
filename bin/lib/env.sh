@@ -26,3 +26,11 @@ fi
 # "$PATH" expands to nothing and tools like lsof in /usr/sbin vanish —
 # checks that shell out then report the opposite of the truth.
 export PATH="$BREW/bin:$BREW/sbin:/usr/bin:/bin:/usr/sbin:/sbin${PATH:+:$PATH}"
+# postgresql@N is keg-only: its psql, createdb and pg_isready are not linked
+# into $BREW/bin. With none on PATH, use the newest installed one.
+if ! command -v psql >/dev/null 2>&1; then
+  _pgbin=""
+  for _pg in "$BREW"/opt/postgresql@*/bin; do [[ -x "$_pg/psql" ]] && _pgbin="$_pg"; done
+  [[ -n "$_pgbin" ]] && PATH="$PATH:$_pgbin"
+  unset _pg _pgbin
+fi

@@ -75,8 +75,35 @@ the symptom is intermittent rather than a clean failure. Stop the other one full
 
 ## Migrating from Valet or Herd
 
-Both leave configuration behind that keeps working invisibly until it doesn't.
-Check for all of these:
+In this order — each step removes something the next would otherwise trip over.
+
+**From Valet**
+
+1. Note your parked and linked paths (`valet paths`, `valet links`) — move or symlink
+   those projects into `~/sites` later; there is no `park`/`link` here.
+2. Stop and remove it: `valet stop`, then `valet uninstall --force` (removes its nginx
+   and dnsmasq configuration and resolver), then `composer global remove laravel/valet`.
+3. Run `./install.sh`, then the sudo steps it prints. Valet's FPM pools, if any were left,
+   are disabled (renamed `*.disabled`), not deleted.
+4. `devstack doctor` — it reports anything of Valet's still configured.
+
+**From Herd**
+
+1. Quit Herd (menu bar → Quit) and stop it starting at login.
+2. Remove it with Herd's own uninstall option where your version has one; otherwise
+   delete `Herd.app` and `~/Library/Application Support/Herd`, then check
+   `/Library/PrivilegedHelperTools/` and `/Library/LaunchDaemons/` for Herd entries.
+3. Herd ships its own PHP: install Homebrew's (`./install.sh` does) and move projects
+   into `~/sites`.
+4. `./install.sh`, the printed sudo steps, then `devstack doctor`.
+
+**Going back:** `./uninstall.sh` restores the files the stack replaced and leaves
+your projects. Note that `mail()` then discards mail until you delete each PHP's
+`conf.d/zz-mailpit.ini` (Valet uses the same Homebrew PHP). Then reinstall Valet
+(`composer global require laravel/valet && valet install`) or Herd.
+
+**Leftovers to check for** — both tools leave configuration behind that keeps working
+invisibly until it doesn't:
 
 ```bash
 ls ~/.config/valet                                  # Valet's home

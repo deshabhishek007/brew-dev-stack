@@ -109,6 +109,14 @@ jobs:
           [ "$code" = "200" ] || fail=1
           curl -sS --max-time 30 "http://wp-site.$TLD/" | grep -qi 'wp-content' \
             && echo "ok: WordPress served" || { echo "FAIL: not WordPress"; fail=1; }
+          # An unknown hostname must get nothing on either port — not the sites folder.
+          for scheme in http https; do
+            code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 10 \
+                   --resolve "rebind.example:80:127.0.0.1" --resolve "rebind.example:443:127.0.0.1" \
+                   "$scheme://rebind.example/" || true)
+            if [ "$code" = "000" ]; then echo "ok: $scheme unknown host refused"
+            else echo "FAIL: $scheme unknown host got $code"; fail=1; fi
+          done
           exit $fail
 
       - name: Stock /bin/bash 3.2, with sites
@@ -141,6 +149,19 @@ jobs:
             [ "$code" = "200" ] || fail=1
           done
           exit $fail
+
+      - name: A second PHP version, pinned to one site
+        run: |
+          bin/devstack php 8.4 --site=plain-site
+          grep -q '^plain-site .*php84-fpm.sock' "$(brew --prefix)/etc/nginx/php-versions.map" \
+            && echo "ok: pin recorded" || { echo "FAIL: no pin in the map"; exit 1; }
+          sudo nginx -s reload
+          curl -sS --max-time 30 "https://plain-site.$TLD/" | grep -q 'PHP 8\.4' \
+            && echo "ok: plain-site served by 8.4" || { echo "FAIL: plain-site not on 8.4"; exit 1; }
+          curl -sS --max-time 30 "https://wp-site.$TLD/" -o /dev/null -w '%{http_code}\n' | grep -q 200 \
+            && echo "ok: wp-site still on the default" || { echo "FAIL: wp-site broke"; exit 1; }
+          ls "$(brew --prefix)/etc/php/8.4/php-fpm.d/"www.conf.bak-* >/dev/null \
+            && echo "ok: 8.4 pool original backed up" || { echo "FAIL: no backup of the 8.4 pool"; exit 1; }
 
       - name: list and rm
         run: |
@@ -211,6 +232,20 @@ jobs:
           grep -q '/usr/bin/true' "$(brew --prefix)"/etc/php/*/conf.d/zz-mailpit.ini \
             && echo "ok: mail() discards rather than delivering after uninstall" \
             || { echo "FAIL: zz-mailpit.ini does not point mail() at /usr/bin/true"; fail=1; }
+          # Every PHP version must still be able to start: its pool and php-fpm.conf
+          # put back, never deleted, and no longer pointing at the stack's socket.
+          for d in "$(brew --prefix)"/etc/php/*/; do
+            v=$(basename "$d")
+            for f in "$d/php-fpm.d/www.conf" "$d/php-fpm.conf"; do
+              [ -f "$f" ] || { echo "FAIL: uninstall deleted $f"; fail=1; continue; }
+            done
+            grep -q "php${v//./}-fpm.sock" "$d/php-fpm.d/www.conf" 2>/dev/null \
+              && { echo "FAIL: PHP $v pool still uses the stack's socket"; fail=1; }
+          done
+          ls "$HOME"/Library/LaunchAgents/dev.brewdevstack.* 2>/dev/null && { echo "FAIL: launch agents left"; fail=1; }
+          ls "$(brew --prefix)"/etc/nginx/servers/ | grep -E '^(local-dev|zz-tunnel|mailpit)\.conf' \
+            && { echo "FAIL: vhosts or their backups left in servers/"; fail=1; }
+          sudo nginx -t || { echo "FAIL: the restored nginx config does not load"; fail=1; }
           [ "$fail" = 0 ] && echo "ok: uninstall left nothing behind"
           exit $fail
 

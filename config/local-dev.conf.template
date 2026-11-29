@@ -57,7 +57,7 @@ server {
     index index.php index.html;
 
     charset utf-8;
-    client_max_body_size 128M;
+    client_max_body_size 520M;
 
     access_log {{BREW}}/var/log/nginx/{{TLD}}-access.log;
     error_log  {{BREW}}/var/log/nginx/{{TLD}}-error.log;
@@ -74,7 +74,7 @@ server {
     }
     if ($wp_ms = "wp-missing") {
         rewrite ^/[_0-9a-zA-Z-]+(/wp-(content|admin|includes)/.*)$ $1 last;
-        rewrite ^/[_0-9a-zA-Z-]+(/wp-[a-z-]+\.php)$ $1 last;
+        rewrite ^/[_0-9a-zA-Z-]+(/.*\.php)$ $1 last;
     }
 
     location / {
