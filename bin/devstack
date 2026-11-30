@@ -2102,7 +2102,7 @@ cmd_install_pgvector() {
   fi
 }
 
-VERSION="0.2.0"
+VERSION="0.2.1"
 
 cmd_mysql() {
 case "${1:-}" in
