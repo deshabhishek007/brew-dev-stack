@@ -136,7 +136,7 @@ usage() {
 Usage: devstack <command> [options]
 
 Sites
-  new <name> [--type=wordpress|laravel|plain] [--db=mysql|pgsql]
+  new <name> [--type=wordpress|laravel|plain|rust|laravel-rust|wprs] [--db=mysql|pgsql]
                                                create site, database, certificate
   list [--json]                                all sites: type, repo, URL
   rm <name> [--keep-db] [--keep-files]         delete site and database
@@ -144,6 +144,8 @@ Sites
   tunnel <name>                                expose a site publicly for webhook testing
   queue <name> [on|off]                        Laravel queue:work as a managed worker
   schedule <name> [on|off]                     Laravel schedule:work as a managed worker
+  app <name> [on|off|restart]                  run a Rust site (Cargo, Laravel for Rust,
+                                               WPRS) on its own port behind nginx
 
 Stack
   status                    what is running and listening
@@ -256,6 +258,8 @@ cmd_logs() {
       # A site name: WordPress writes its own debug.log when WP_DEBUG_LOG is
       # on (Bedrock under web/app), Laravel its storage/logs/laravel.log.
       local f
+      # An app site's build and server output, written by its launchd agent.
+      [[ -f "$(app_log "$what")" ]] && { echo "→ $what app (build and server output)"; tail -f "$(app_log "$what")"; return; }
       for f in "$SITES_DIR/$what/wp-content/debug.log" "$SITES_DIR/$what/web/app/debug.log" \
                "$SITES_DIR/$what/storage/logs/laravel.log"; do
         [[ -f "$f" ]] && { echo "→ $what ${f#"$SITES_DIR/$what/"}"; tail -f "$f"; return; }
@@ -431,8 +435,9 @@ cmd_doctor() {
   for plist in "$HOME"/Library/LaunchAgents/dev.brewdevstack.*.plist; do
     [[ -e "$plist" ]] || continue
     [[ "$(basename "$plist")" == dev.brewdevstack.mailpit.plist ]] && continue
-    wsite="$(basename "$plist" .plist)"; wsite="${wsite#dev.brewdevstack.}"; wsite="${wsite%.*}"
-    [[ -d "$SITES_DIR/$wsite" ]] || bad "worker $(basename "$plist" .plist) belongs to a site that no longer exists — devstack queue $wsite off / devstack schedule $wsite off"
+    wsite="$(basename "$plist" .plist)"; wsite="${wsite#dev.brewdevstack.}"
+    local wkind="${wsite##*.}"; wsite="${wsite%.*}"
+    [[ -d "$SITES_DIR/$wsite" ]] || bad "worker $(basename "$plist" .plist) belongs to a site that no longer exists — devstack $wkind $wsite off"
   done
 
   # macOS privacy protection blocks nginx and php-fpm from these folders.
@@ -858,7 +863,7 @@ mysql_root() {
 }
 
 cmd_new() {
-  local site="${1:-}" type="wordpress" dbkind="mysql"
+  local site="${1:-}" type="wordpress" dbkind="" a
   shift || true
   for a in "$@"; do
     case "$a" in
@@ -867,8 +872,11 @@ cmd_new() {
       *) bad "Unknown option: $a"; exit 1 ;;
     esac
   done
-  [[ -n "$site" ]] || { bad "Usage: devstack new <sitename> [--type=wordpress|laravel|plain] [--db=mysql|pgsql]"; exit 1; }
-  case "$type" in wordpress|laravel|plain) ;; *) bad "Unknown type '$type'. Use wordpress, laravel or plain."; exit 1 ;; esac
+  [[ -n "$site" ]] || { bad "Usage: devstack new <sitename> [--type=wordpress|laravel|plain|rust|laravel-rust|wprs] [--db=mysql|pgsql]"; exit 1; }
+  case "$type" in wordpress|laravel|plain|rust|laravel-rust|wprs) ;;
+    *) bad "Unknown type '$type'. Use wordpress, laravel, plain, rust, laravel-rust or wprs."; exit 1 ;; esac
+  # Laravel for Rust is built for Postgres; every other type defaults to MySQL.
+  [[ -n "$dbkind" ]] || { [[ "$type" == laravel-rust ]] && dbkind=pgsql || dbkind=mysql; }
   case "$dbkind" in mysql|pgsql) ;; *) bad "Unknown database '$dbkind'. Use mysql or pgsql."; exit 1 ;; esac
   [[ "$type" == "wordpress" && "$dbkind" == "pgsql" ]] && { bad "WordPress requires MySQL."; exit 1; }
   if [[ "$dbkind" == "pgsql" ]]; then
@@ -877,8 +885,8 @@ cmd_new() {
   fi
 
   load_config
-  # Only WordPress needs an admin identity; Laravel and plain sites do not.
-  [[ "$type" != wordpress || -n "${ADMIN_EMAIL:-}" ]] || { bad "WordPress sites need your admin name and email first. Run:  devstack config"; exit 1; }
+  # Only WordPress and WPRS need an admin identity; the other types do not.
+  [[ ( "$type" != wordpress && "$type" != wprs ) || -n "${ADMIN_EMAIL:-}" ]] || { bad "$type sites need your admin name and email first. Run:  devstack config"; exit 1; }
 
   # Must be a valid DNS label, or it cannot appear in the certificate.
   [[ "$site" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ && ${#site} -le 63 ]] || {
@@ -888,6 +896,13 @@ cmd_new() {
   case "$type" in
     wordpress) type -P wp >/dev/null || { bad "wp-cli not found:  brew install wp-cli"; exit 1; } ;;
     laravel)   command -v composer >/dev/null || { bad "composer not found:  brew install composer"; exit 1; } ;;
+    rust)      [[ -n "$(app_tool cargo)" ]] || { bad "cargo not found — install Rust:  brew install rustup && rustup-init"; exit 1; } ;;
+    laravel-rust)
+      [[ -n "$(app_tool laravel)" ]] || { bad "Laravel CLI not found — install it:  curl -fsSL https://laravel.com/install.sh | sh"; exit 1; }
+      [[ -n "$(app_tool cargo)" ]]   || { bad "cargo not found — Laravel for Rust needs Rust 1.99+:  brew install rustup && rustup-init"; exit 1; }
+      command -v npm >/dev/null      || { bad "npm not found — Laravel for Rust needs Node:  brew install node"; exit 1; } ;;
+    wprs)      [[ -n "$(app_tool wprs)" ]] || { bad "wprs not found — build it (github.com/cullenwebber/wprs) and put it on PATH, or set WPRS_BIN in $CONFIG_FILE"; exit 1; }
+               wprs_home "$(app_tool wprs)" >/dev/null || { bad "no assets/ folder next to $(app_tool wprs) — set WPRS_HOME in $CONFIG_FILE to the wprs checkout or release folder"; exit 1; } ;;
   esac
   # Only MySQL sites need MySQL: a Postgres-only stack (WITH_MYSQL=0) must
   # still be able to create a pgsql Laravel or plain site.
@@ -1046,6 +1061,112 @@ PHPEOF
     fi
     ;;
 
+  rust)
+    info_step "cargo project"
+    local cargo; cargo="$(app_tool cargo)"
+    "$cargo" init --quiet --name "$site" "$dir"
+    # --quiet: cargo add otherwise lists every feature of every crate.
+    (cd "$dir" && "$cargo" add --quiet axum && "$cargo" add --quiet tokio --features macros,rt-multi-thread)
+    cat > "$dir/src/main.rs" <<RSEOF
+// $site — local development, served at $url by devstack.
+//
+// devstack runs this under launchd with PORT set, puts nginx (and HTTPS) in
+// front of it, and rebuilds and restarts it whenever a .rs file is saved.
+use axum::{Router, response::Html, routing::get};
+
+#[tokio::main]
+async fn main() {
+    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".into());
+    let addr = format!("127.0.0.1:{port}");
+    let app = Router::new().route("/", get(|| async { Html("<h1>$site</h1><p>Rust, via devstack</p>") }));
+    let listener = tokio::net::TcpListener::bind(&addr).await.expect("port in use");
+    println!("listening on http://{addr}");
+    axum::serve(listener, app).await.expect("server error");
+}
+RSEOF
+    # DATABASE_URL is what sqlx, diesel and sea-orm read. The starter does not
+    # use it; load .env with the dotenvy crate when the app needs a database.
+    if [[ "$dbkind" == pgsql ]]; then
+      printf 'DATABASE_URL=postgres://%s@127.0.0.1:5432/%s\n' "$dbuser" "$db" > "$dir/.env"
+    else
+      printf 'DATABASE_URL=mysql://%s:%s@127.0.0.1:3306/%s\n' "$dbuser" "$dbpass" "$db" > "$dir/.env"
+    fi
+    chmod 600 "$dir/.env"
+    printf '.env\n' >> "$dir/.gitignore"
+
+    info_step "compiling (the first build downloads crates and takes a minute)"
+    local build_out
+    build_out="$(cd "$dir" && "$cargo" build 2>&1)" || {
+      bad "cargo build failed:"; printf '%s\n' "$build_out" | tail -15 | sed 's/^/    /'; exit 1; }
+    ;;
+
+  laravel-rust)
+    info_step "laravel new --rust (downloads, installs npm packages and compiles: several minutes)"
+    rmdir "$dir" 2>/dev/null || true   # the Laravel CLI wants to create it itself
+    local lr_out
+    lr_out="$(cd "$SITES_DIR" && PATH="$(dirname "$(app_tool cargo)"):$PATH" "$(app_tool laravel)" new "$site" --rust </dev/null 2>&1)" || {
+      bad "laravel new failed:"; printf '%s\n' "$lr_out" | tail -15 | sed 's/^/    /'; exit 1; }
+    [[ -f "$dir/Cargo.toml" ]] || { bad "laravel new did not create a Laravel for Rust project in $dir"; exit 1; }
+
+    info_step ".env"
+    # Postgres is the framework's default; MySQL is a Cargo feature switch.
+    local lr_db_url lr_conn=postgres
+    lr_db_url="postgres://$dbuser@127.0.0.1:5432/$db"
+    if [[ "$dbkind" == mysql ]]; then
+      lr_conn=mysql; lr_db_url="mysql://$dbuser:$dbpass@127.0.0.1:3306/$db"
+      /usr/bin/sed -i '' 's/"database-postgres"/"database-mysql"/' "$dir/Cargo.toml"
+    fi
+    /usr/bin/sed -i '' \
+      -e "s|^APP_NAME=.*|APP_NAME=$site|" \
+      -e "s|^APP_ENV=.*|APP_ENV=local|" \
+      -e "s|^APP_URL=.*|APP_URL=$url|" \
+      -e "s|^DB_CONNECTION=.*|DB_CONNECTION=$lr_conn|" \
+      -e "s|^DATABASE_URL=.*|DATABASE_URL=$lr_db_url|" \
+      "$dir/.env"
+    chmod 600 "$dir/.env"
+
+    info_step "migrations"
+    local mig_out
+    if mig_out="$(cd "$dir" && PATH="$(dirname "$(app_tool cargo)"):$PATH" "$(app_tool laravel)" migrate </dev/null 2>&1)"; then
+      ok "migrations ran"
+    else
+      warn "migrations failed — run: cd $dir && laravel migrate"
+      printf '%s\n' "$mig_out" | tail -5 | sed 's/^/      /'
+    fi
+    ;;
+
+  wprs)
+    info_step "wprs.toml"
+    local wbin; wbin="$(app_tool wprs)"
+    mkdir -p "$dir/wp-content/uploads"
+    # wp-admin and wp-includes are served from <site>/assets. They belong to
+    # the binary that serves them, so link them rather than copy: rebuilding
+    # wprs updates every site at once. Themes and plugins are compiled in.
+    ln -s "$(wprs_home "$wbin")/assets" "$dir/assets"
+    local w_url k mail
+    if [[ "$dbkind" == pgsql ]]; then w_url="postgresql://$dbuser@127.0.0.1:5432/$db"
+    else w_url="mysql://$dbuser:$dbpass@127.0.0.1:3306/$db"; fi
+    mail=$'transport = "log"\nlog_path = "mail.jsonl"'
+    curl -sf --max-time 2 http://127.0.0.1:8025/readyz >/dev/null 2>&1 \
+      && mail=$'transport = "smtp"\nhost = "127.0.0.1"\nport = 1025\ntls = "none"'
+    {
+      printf '# %s — WPRS, served at %s by devstack (devstack app %s).\n\n' "$site" "$url" "$site"
+      printf '[database]\nurl = "%s"\nprefix = "wp_"\n\n' "$w_url"
+      printf '[mail]\n%s\n\n[wordpress]\n' "$mail"
+      for k in AUTH_KEY SECURE_AUTH_KEY LOGGED_IN_KEY NONCE_KEY AUTH_SALT SECURE_AUTH_SALT LOGGED_IN_SALT NONCE_SALT; do
+        printf '%s = "%s"\n' "$k" "$(openssl rand -hex 32)"
+      done
+      printf 'WP_DEBUG = true\nWP_DEBUG_LOG = true\nWP_DEBUG_DISPLAY = false\n'
+    } > "$dir/wprs.toml"
+    chmod 600 "$dir/wprs.toml"
+
+    info_step "installing WPRS"
+    local w_out
+    w_out="$(cd "$dir" && printf '%s\n' "$adminpass" | "$wbin" install --config wprs.toml --url "$url" --title "$site" \
+      --admin-user "$ADMIN_USER" --admin-email "$ADMIN_EMAIL" --admin-password-stdin 2>&1)" || {
+      bad "wprs install failed:"; printf '%s\n' "$w_out" | tail -10 | sed 's/^/    /'; exit 1; }
+    ;;
+
   plain)
     info_step "scaffolding"
     mkdir -p "$dir/public"
@@ -1079,11 +1200,18 @@ MDEOF
     && ok "certificate now covers $site.$TLD" || warn "certificate regeneration failed — run site-cert-regen"
   _NEW_DONE=1; trap - EXIT
 
+  # The site exists now; an app that will not start is reported, not undone.
+  local app_ok=1
+  if [[ -n "$(app_kind "$dir")" ]]; then
+    info_step "app agent and vhost"
+    app_start "$site" || app_ok=0
+  fi
+
   echo
   ok "$site created ($type)"
   echo
   echo "  URL       $url"
-  if [[ "$type" == "wordpress" ]]; then
+  if [[ "$type" == "wordpress" || "$type" == wprs ]]; then
     echo "  Admin     $url/wp-admin"
     echo "  Username  $ADMIN_USER"
     echo "  Password  $adminpass"
@@ -1095,7 +1223,15 @@ MDEOF
                echo "    wp user update $ADMIN_USER --user_pass='new-password' --path=$dir" ;;
     laravel)   echo "  Credentials are already written to $dir/.env" ;;
     plain)     echo "  Credentials are in $dir/README.md — move them into your app's config." ;;
+    rust)      echo "  DATABASE_URL is in $dir/.env. Saving a .rs file rebuilds and restarts the app." ;;
+    laravel-rust)
+      echo "  DATABASE_URL is in $dir/.env. laravel dev rebuilds the app when you save."
+      echo "  Behind nginx, Laravel for Rust builds http:// URLs until it trusts the proxy:"
+      echo "    in src/app.rs:  .with_middleware(|middleware, _| { middleware.trust_proxies([\"127.0.0.1\"]); })" ;;
+    wprs)      echo "  The admin password is shown once. Database settings are in $dir/wprs.toml."
+               echo "  PHP plugins and themes do not run on WPRS; its own are compiled into the binary." ;;
   esac
+  (( app_ok )) || warn "The app did not start — fix the cause above, then:  devstack app $site on"
   echo
   warn "Reload nginx so the new certificate is served:  sudo nginx -s reload"
 }
@@ -1103,6 +1239,11 @@ MDEOF
 # --- list ------------------------------------------------------------------
 site_kind() {  # site_kind <dir> -> human label
   local d="$1"
+  case "$(app_kind "$d")" in
+    wprs)         echo "WPRS"; return ;;
+    laravel-rust) echo "Laravel Rust"; return ;;
+    rust)         echo "Rust"; return ;;
+  esac
   if   [[ -f "$d/wp-config.php" || -f "$d/wp-load.php" ]]; then echo "WordPress"
   elif [[ -f "$d/artisan" ]]; then echo "Laravel"
   elif [[ -f "$d/bin/console" ]]; then echo "Symfony"
@@ -1144,6 +1285,10 @@ cmd_list() {
     kind="$(site_kind "${d%/}")"
     repo="$(site_repo "${d%/}")"
     docroot="$(site_docroot "${d%/}")"
+    # An app site has no docroot: nginx proxies it to its port.
+    if [[ -n "$(app_kind "${d%/}")" ]]; then
+      docroot="app"; [[ -n "$(app_port "$name")" ]] && docroot="app:$(app_port "$name")"
+    fi
     link="false"; [[ -L "${d%/}" ]] && link="true"
     n=$((n+1))
     if grep -qE '^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?$' <<<"$name"; then
@@ -1169,7 +1314,7 @@ cmd_list() {
   while IFS="$SEP" read -r name kind docroot repo url path link mtime; do
     local mark=""; [[ "$link" == "true" ]] && mark=" →link"
     local shown="$url"; [[ -z "$url" ]] && shown="(name not a valid hostname — not served)"
-    local dr="root"; [[ "$docroot" != "root" ]] && dr="$docroot/"
+    local dr="$docroot"; [[ "$docroot" == public || "$docroot" == web ]] && dr="$docroot/"
     printf '  %-24s %-15s %-8s %-28s %s%s\n' "${name:0:24}" "$kind" "$dr" "${repo:0:28}" "$shown" "$mark"
   done < "$rows"
   rm -f "$rows"
@@ -1206,7 +1351,7 @@ cmd_rm() {
   fi
   # With MySQL stopped every lookup below says "no database", and the files
   # would go while the database and its user stay behind, unmentioned.
-  if [[ "$keep_db" == 0 && "$conf_engine" != pgsql* ]] && command -v mysql >/dev/null && \
+  if [[ "$keep_db" == 0 && "$conf_engine" != pgsql* && "$conf_engine" != postgres* ]] && command -v mysql >/dev/null && \
      ! mysql_root -N -e "SELECT 1" >/dev/null 2>&1; then
     bad "MySQL is not reachable, so this site's database cannot be found or dropped."
     echo "       Start it (brew services start $(mysql_formula | grep . || echo mysql)), or pass --keep-db."
@@ -1261,7 +1406,7 @@ cmd_rm() {
   # KeepAlive queue worker would be respawned in a missing folder every 10s,
   # and a later site with the same name would silently inherit the pin.
   local workers="" kind
-  for kind in queue schedule; do
+  for kind in queue schedule app; do
     [[ -f "$HOME/Library/LaunchAgents/$(worker_label "$kind" "$site").plist" ]] && workers+="$kind "
   done
   local pinned=0
@@ -1314,6 +1459,11 @@ cmd_rm() {
       rm -f "$HOME/Library/LaunchAgents/$(worker_label "$kind" "$site").plist"
       ok "stopped $kind worker"
     done
+  fi
+  # An app site's vhost goes with its agent: left behind, it proxies the name
+  # to a port nothing answers on, or to whatever claims that port next.
+  if (( stop_workers )) && [[ -f "$(app_vhost "$site")" ]]; then
+    rm -f "$(app_vhost "$site")" "$(app_log "$site")" && ok "removed app vhost"
   fi
   if [[ "$db_exists" == "1" && "$keep_db" == "0" ]]; then
     if [[ "$dbengine" == "pgsql" ]]; then
@@ -1647,6 +1797,8 @@ cmd_tunnel() {
   # The stack's own tools run with no passwords (phpMyAdmin against root, the
   # dashboard's logs): published, they hand the internet every database.
   site_reserved "$site" && { bad "'$site' is part of the stack, not a site — it is never tunnelled"; exit 1; }
+  # The tunnel vhost serves files and PHP from a docroot; it cannot proxy.
+  [[ -z "$(app_kind "$SITES_DIR/$site")" ]] || { bad "$site is an app site ($(app_kind "$SITES_DIR/$site")) — tunnels serve PHP and static sites only, for now"; exit 1; }
 
   command -v cloudflared >/dev/null || {
     echo "Installing cloudflared (Cloudflare's tunnel client, from Homebrew)…"
@@ -1923,6 +2075,204 @@ workers_refresh() {
   return 0
 }
 
+# --- app sites (Rust) ------------------------------------------------------
+# An app site is its own HTTP server, not files for php-fpm: a plain Cargo
+# project, Laravel for Rust, or WPRS. devstack gives it a port, runs it under
+# launchd, and writes an nginx vhost for <site>.TLD that proxies to the port.
+APP_PORT_MIN=4100
+APP_PORT_MAX=4999
+
+app_kind() {  # app_kind <dir> -> wprs | laravel-rust | rust, or nothing
+  local d="$1"
+  if   [[ -f "$d/wprs.toml" ]]; then echo wprs
+  elif [[ -f "$d/Cargo.toml" ]] && grep -q 'laravel-rust' "$d/Cargo.toml"; then echo laravel-rust
+  elif [[ -f "$d/Cargo.toml" ]]; then echo rust
+  fi
+  return 0
+}
+app_vhost() { printf '%s/etc/nginx/servers/app-%s.conf' "$BREW" "$1"; }
+app_log()   { printf '%s/var/log/devstack-app-%s.log' "$BREW" "$1"; }
+app_port()  {  # the port a site's vhost proxies to, or nothing
+  [[ -f "$(app_vhost "$1")" ]] || return 0
+  sed -nE '/proxy_pass/{s|.*proxy_pass http://127\.0\.0\.1:([0-9]+);.*|\1|p;q;}' "$(app_vhost "$1")"
+}
+
+app_pick_port() {  # the lowest free port no other app vhost has claimed
+  local used=" " f p
+  for f in "$BREW"/etc/nginx/servers/app-*.conf; do
+    [[ -f "$f" ]] || continue
+    used+="$(sed -nE '/proxy_pass/{s|.*127\.0\.0\.1:([0-9]+);.*|\1|p;q;}' "$f") "
+  done
+  for ((p = APP_PORT_MIN; p <= APP_PORT_MAX; p++)); do
+    [[ "$used" == *" $p "* ]] && continue
+    nc -z -G1 127.0.0.1 "$p" >/dev/null 2>&1 && continue
+    echo "$p"; return 0
+  done
+  return 1
+}
+
+# Absolute paths for the plist: launchd starts agents with a minimal PATH, and
+# rustup's cargo and the Laravel CLI live outside Homebrew's bin.
+app_tool() {  # app_tool <name> -> absolute path, or nothing
+  local t
+  t="$(PATH="$PATH:$HOME/.cargo/bin:$HOME/.laravel/bin:$BREW/opt/rustup/bin" command -v "$1" 2>/dev/null || true)"
+  [[ "$1" == wprs && -n "${WPRS_BIN:-}" ]] && t="$WPRS_BIN"
+  printf '%s' "$t"
+}
+
+wprs_home() {  # wprs_home <binary> -> the folder holding its assets/ (release: bin/.., source: target/release/../..)
+  [[ -n "${WPRS_HOME:-}" ]] && { printf '%s' "$WPRS_HOME"; return 0; }
+  local bin d; bin="$(dirname "$(readlink -f "$1")")"
+  for d in "$bin/.." "$bin/../.."; do
+    [[ -d "$d/assets/wp-includes" ]] && { (cd "$d" && pwd -P); return 0; }
+  done
+  return 1
+}
+
+app_plist() {  # app_plist <site> <kind> <port> -> writes the agent, prints its path
+  local site="$1" kind="$2" port="$3"
+  local label; label="$(worker_label app "$site")"
+  local file="$HOME/Library/LaunchAgents/$label.plist"
+  local dir="$SITES_DIR/$site" log; log="$(app_log "$site")"
+  local args=() a xml="" cargo
+  cargo="$(app_tool cargo)"
+  case "$kind" in
+    # Rebuild and restart on save. target/ is ignored through .gitignore.
+    rust)         args=("$(app_tool watchexec)" --restart --watch src --watch Cargo.toml --exts "rs,toml" -- "$cargo" run) ;;
+    # laravel dev watches the code itself, and runs Vite and a queue worker.
+    laravel-rust) args=("$(app_tool laravel)" dev) ;;
+    wprs)         args=("$(app_tool wprs)" serve --config wprs.toml --listen "127.0.0.1:$port") ;;
+  esac
+  for a in "${args[@]}"; do xml+="    <string>$a</string>"$'\n'; done
+  local tooldirs=""
+  [[ -n "$cargo" ]] && tooldirs="$(dirname "$cargo"):"
+
+  # PORT is the usual convention (the rust starter reads it); SERVER_* is
+  # Laravel for Rust's. APP_ENV=local: Laravel for Rust runs as production
+  # when it is unset, and then rejects every hostname but APP_URL's.
+  cat > "$file" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$label</string>
+  <key>ProgramArguments</key>
+  <array>
+$xml  </array>
+  <key>WorkingDirectory</key><string>$dir</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>$tooldirs$HOME/.cargo/bin:$HOME/.laravel/bin:$BREW/bin:$BREW/sbin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key><string>$HOME</string>
+    <key>HOST</key><string>127.0.0.1</string>
+    <key>PORT</key><string>$port</string>
+    <key>SERVER_HOST</key><string>127.0.0.1</string>
+    <key>SERVER_PORT</key><string>$port</string>
+    <key>APP_ENV</key><string>local</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>$log</string>
+  <key>StandardErrorPath</key><string>$log</string>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>ProcessType</key><string>Interactive</string>
+</dict>
+</plist>
+EOF
+  printf '%s' "$file"
+}
+
+app_stop() {  # app_stop <site> — agent and vhost; safe when neither exists
+  local label; label="$(worker_label app "$1")"
+  launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+  rm -f "$HOME/Library/LaunchAgents/$label.plist" "$(app_vhost "$1")"
+}
+
+app_start() {  # app_start <site> — vhost, agent, certificate; returns 1 if the agent will not stay up
+  local site="$1" dir="$SITES_DIR/$1" kind port label file log
+  kind="$(app_kind "$dir")"
+  label="$(worker_label app "$site")"
+  file="$HOME/Library/LaunchAgents/$label.plist"
+  log="$(app_log "$site")"
+
+  case "$kind" in
+    rust)
+      [[ -n "$(app_tool cargo)" ]] || { bad "cargo not found — install Rust:  brew install rustup && rustup-init"; return 1; }
+      if [[ -z "$(app_tool watchexec)" ]]; then
+        echo "Installing watchexec (rebuilds the app on save, from Homebrew)…"
+        brew install watchexec >/dev/null || { bad "brew install watchexec failed"; return 1; }
+      fi ;;
+    laravel-rust)
+      [[ -n "$(app_tool laravel)" ]] || { bad "Laravel CLI not found — install it:  curl -fsSL https://laravel.com/install.sh | sh"; return 1; } ;;
+    wprs)
+      [[ -n "$(app_tool wprs)" ]] || { bad "wprs not found — build it (github.com/cullenwebber/wprs) and put it on PATH, or set WPRS_BIN in $CONFIG_FILE"; return 1; } ;;
+    *) bad "$site is not an app site (no Cargo.toml or wprs.toml)"; return 1 ;;
+  esac
+
+  port="$(app_port "$site")"
+  [[ -n "$port" ]] || port="$(app_pick_port)" || { bad "no free port between $APP_PORT_MIN and $APP_PORT_MAX"; return 1; }
+  sed -e "s|{{BREW}}|$BREW|g" -e "s|{{TLD}}|$TLD|g" -e "s|{{SITE}}|$site|g" -e "s|{{PORT}}|$port|g" \
+    "$BIN_DIR/../config/app.conf.template" > "$(app_vhost "$site")"
+
+  # launchd never rotates the log. Start over past 10 MB.
+  if [[ -f "$log" ]] && (( $(wc -c < "$log") > 10485760 )); then : > "$log"; fi
+  app_plist "$site" "$kind" "$port" >/dev/null
+  launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+  for _ in $(seq 1 10); do grep -q "$label" <<<"$(out_of launchctl list)" || break; sleep 1; done
+  launchctl enable "gui/$(id -u)/$label" 2>/dev/null || true
+  for _ in 1 2 3; do launchctl bootstrap "gui/$(id -u)" "$file" 2>/dev/null && break; sleep 2; done
+  sleep 3
+  if ! worker_running "$label"; then
+    bad "$site does not stay up (exit status $(worker_last_exit "$label")) — removed its agent; last log lines:"
+    tail -5 "$log" 2>/dev/null | sed 's/^/    /'
+    app_stop "$site"
+    return 1
+  fi
+  SITES_DIR="$SITES_DIR" TLD="$TLD" "$BIN_DIR/site-cert-regen" >/dev/null 2>&1 \
+    || warn "certificate regeneration failed — run: devstack reload"
+  ok "$site running ($kind) on 127.0.0.1:$port → https://$site.$TLD"
+}
+
+cmd_app() {
+  local site="${1:-}" action="${2:-}"
+  [[ -n "$site" ]] || { bad "Usage: devstack app <site> [on|off|restart]"; exit 1; }
+  local label; label="$(worker_label app "$site")"
+
+  # Like the workers: stopping must work for a site already deleted by hand.
+  if [[ "$action" == off ]]; then
+    site_is_hostname "$site" || { bad "'$site' is not a site name"; exit 1; }
+    app_stop "$site"
+    ok "$site stopped and its vhost removed"
+    warn "Reload nginx:  sudo nginx -s reload"
+    return 0
+  fi
+
+  require_site "$site" hostname
+  site_reserved "$site" && { bad "'$site' is part of the stack"; exit 1; }
+  local kind; kind="$(app_kind "$SITES_DIR/$site")"
+  [[ -n "$kind" ]] || { bad "$site is not an app site (no Cargo.toml or wprs.toml) — PHP sites need no app"; exit 1; }
+
+  case "$action" in
+    "")
+      local port; port="$(app_port "$site")"
+      if [[ -z "$port" ]]; then warn "$site ($kind) is not set up as an app — start it:  devstack app $site on"; return 0; fi
+      if worker_running "$label"; then ok "$site running ($kind), port $port"
+      elif grep -q "$label" <<<"$(out_of launchctl list)"; then bad "$site not running (exit status $(worker_last_exit "$label")) — devstack logs $site"
+      else bad "$site is not loaded in launchd — devstack app $site on"; fi
+      if nc -z -G1 127.0.0.1 "$port" >/dev/null 2>&1; then ok "answering on 127.0.0.1:$port"
+      else warn "nothing answers on 127.0.0.1:$port yet — a first build takes minutes:  devstack logs $site"; fi
+      echo "  url: https://$site.$TLD"
+      echo "  log: $(app_log "$site")" ;;
+    on)
+      app_start "$site" || exit 1
+      warn "Reload nginx so it routes $site.$TLD to the app:  sudo nginx -s reload" ;;
+    restart)
+      [[ -f "$HOME/Library/LaunchAgents/$label.plist" ]] || { bad "$site is not running as an app — devstack app $site on"; exit 1; }
+      launchctl kickstart -k "gui/$(id -u)/$label" && ok "$site restarted" ;;
+    *) bad "Use: devstack app $site [on|off|restart]"; exit 1 ;;
+  esac
+}
+
 # --- json output -----------------------------------------------------------
 # Hand-rolled JSON in shell gets escaping wrong sooner or later, and PHP is
 # guaranteed present here. Collect rows as tab-separated fields, then convert
@@ -1984,6 +2334,12 @@ site_db_conf() {
   if [[ -n "${f:-}" ]]; then
     printf '%s%s%s%s%s%s%s%s%s%s%s\n' "${f#"$dir"/}" "$SEP" mysql "$SEP" "$(wp_define "$f" DB_HOST)" "$SEP" \
       "$(wp_define "$f" DB_NAME)" "$SEP" "$(wp_define "$f" DB_USER)" "$SEP" "$(wp_define "$f" DB_PASSWORD)"
+  elif [[ -f "$dir/wprs.toml" ]]; then
+    local wurl; wurl="$(sed -nE '/^\[database\]/,/^\[/{s/^[[:space:]]*url[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p;}' "$dir/wprs.toml")"
+    if [[ "$wurl" =~ ^([a-z0-9]+)://([^:@/]*)(:([^@/]*))?@([^:/?]+)(:[0-9]+)?/([^?]+) ]]; then
+      printf '%s%s%s%s%s%s%s%s%s%s%s\n' "wprs.toml" "$SEP" "${BASH_REMATCH[1]}" "$SEP" "${BASH_REMATCH[5]}" "$SEP" \
+        "${BASH_REMATCH[7]}" "$SEP" "${BASH_REMATCH[2]}" "$SEP" "${BASH_REMATCH[4]}"
+    fi
   elif [[ -f "$dir/.env" ]]; then
     f="$dir/.env"
     local url; url="$(env_value "$f" DATABASE_URL)"
@@ -2144,6 +2500,7 @@ case "${1:-}" in
   tunnel)  shift; cmd_tunnel "${1:-}" ;;
   queue)   shift; worker_toggle queue "${1:-}" "${2:-}" ;;
   schedule) shift; worker_toggle schedule "${1:-}" "${2:-}" ;;
+  app)     shift; cmd_app "${1:-}" "${2:-}" ;;
   status)  cmd_status ;;
   doctor)  cmd_doctor ;;
   start)   cmd_start ;;

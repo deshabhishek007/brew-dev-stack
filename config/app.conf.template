@@ -1,0 +1,44 @@
+# {{SITE}}.{{TLD}} — an app site: its own HTTP server on 127.0.0.1:{{PORT}},
+# run by launchd as dev.brewdevstack.{{SITE}}.app. Written by `devstack app
+# {{SITE}} on`; `devstack app {{SITE}} off` removes it.
+#
+# An exact server_name (and a leading wildcard) outranks the regex vhost in
+# local-dev.conf, so this site is proxied instead of handed to php-fpm.
+server {
+    listen 127.0.0.1:80;
+    listen 127.0.0.1:443 ssl;
+    http2 on;
+
+    server_name {{SITE}}.{{TLD}} *.{{SITE}}.{{TLD}};
+
+    ssl_certificate     {{BREW}}/etc/nginx/certs/local-{{TLD}}.pem;
+    ssl_certificate_key {{BREW}}/etc/nginx/certs/local-{{TLD}}-key.pem;
+
+    client_max_body_size 520M;
+
+    access_log {{BREW}}/var/log/nginx/{{TLD}}-access.log;
+    error_log  {{BREW}}/var/log/nginx/{{TLD}}-error.log;
+
+    location / {
+        proxy_pass http://127.0.0.1:{{PORT}};
+        proxy_http_version 1.1;
+        # Websockets (Reverb, live reload) need the upgrade passed through;
+        # $http_connection keeps ordinary requests on keep-alive.
+        proxy_set_header Upgrade           $http_upgrade;
+        proxy_set_header Connection        $http_connection;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host  $host;
+        proxy_read_timeout 300s;
+    }
+
+    # Nothing listening yet is the normal state during a first build, which
+    # takes minutes. Say so, instead of nginx's bare "502 Bad Gateway".
+    error_page 502 504 @app_down;
+    location @app_down {
+        default_type text/plain;
+        return 502 "{{SITE}}.{{TLD}}: the app is not answering on port {{PORT}}. It may still be compiling.\n\n  devstack app {{SITE}}     is it running?\n  devstack logs {{SITE}}    build and server output\n";
+    }
+}

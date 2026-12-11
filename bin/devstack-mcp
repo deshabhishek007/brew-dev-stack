@@ -243,7 +243,7 @@ $TOOLS = [
         'fn' => fn(array $a): string => run_checked('doctor --json'),
     ],
     'list_sites' => [
-        'description' => 'Every local site: name, type ("WordPress", "Laravel", "Symfony", "PHP (composer)", "PHP", "static", or "-" when unknown), docroot (root/public/web), git repo (owner/name or "-"), url ("" for folders whose name is not a valid hostname, so nginx does not serve them), path, symlink (true when the folder is a symlink), modified (epoch seconds).'
+        'description' => 'Every local site: name, type ("WordPress", "Laravel", "Symfony", "PHP (composer)", "PHP", "static", "Rust", "Laravel Rust", "WPRS", or "-" when unknown), docroot (root/public/web, or app:<port> for a Rust site nginx proxies to its own server), git repo (owner/name or "-"), url ("" for folders whose name is not a valid hostname, so nginx does not serve them), path, symlink (true when the folder is a symlink), modified (epoch seconds).'
             . sprintf(UNTRUSTED, 'whoever named the folders and git remotes'),
         'schema' => ['type' => 'object', 'properties' => new stdClass(), 'required' => []],
         'annotations' => ['readOnlyHint' => true],
@@ -401,7 +401,7 @@ $TOOLS = [
         },
     ],
     'create_site' => [
-        'description' => 'Create a new local site: database, scaffolding, certificate. Types: wordpress (default), laravel, plain. db: mysql (default) or pgsql (not for wordpress). Requires a reload afterwards for HTTPS; HTTP serves immediately.',
+        'description' => 'Create a new local site: database, scaffolding, certificate. Types: wordpress (default), laravel, plain (Rust types take minutes to build: use the CLI, devstack new <name> --type=rust|laravel-rust|wprs). db: mysql (default) or pgsql (not for wordpress). Requires a reload afterwards for HTTPS; HTTP serves immediately.',
         'schema' => ['type' => 'object',
             'properties' => [
                 'name' => ['type' => 'string', 'pattern' => '^[a-z0-9]([a-z0-9-]*[a-z0-9])?$', 'maxLength' => 63,

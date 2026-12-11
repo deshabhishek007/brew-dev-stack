@@ -120,7 +120,7 @@ sudo brew services stop dnsmasq >/dev/null 2>&1 && ok "stopped dnsmasq" || skip 
 launchctl bootout "gui/$(id -u)/dev.brewdevstack.mailpit" 2>/dev/null || true
 rm -f "$HOME/Library/LaunchAgents/dev.brewdevstack.mailpit.plist" && ok "mailpit agent removed"
 
-# Laravel queue/schedule workers, one agent per site.
+# Laravel queue/schedule workers and app sites, one agent each.
 found_worker=0
 for plist in "$HOME"/Library/LaunchAgents/dev.brewdevstack.*.plist; do
   [[ -e "$plist" ]] || continue
@@ -143,6 +143,8 @@ rm -f "$BREW/etc/nginx/servers/local-dev.conf" \
 # Backups of those vhosts: Homebrew's stock nginx.conf includes servers/*, so a
 # leftover copy would load against deleted certificates and stop nginx.
 rm -f "$BREW"/etc/nginx/servers/{local-dev,zz-tunnel,mailpit}.conf.*
+# App sites' vhosts (devstack app): they use the certificates removed above.
+rm -f "$BREW"/etc/nginx/servers/app-*.conf "$BREW"/var/log/devstack-app-*.log
 rm -rf "$BREW/etc/nginx/brew-dev-stack-backups"
 ok "nginx vhosts, their backups, map, tunnel targets and certificates removed"
 # Releases before 0.2.0 wrote nginx.conf without the marker ("No Valet" was

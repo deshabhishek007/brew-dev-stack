@@ -13,6 +13,7 @@ nothing listens beyond `127.0.0.1`.
 | **PHP** | every Homebrew `php@8.x` — switchable globally **or per site** · Xdebug (trigger-based) |
 | **Databases** | MySQL · PostgreSQL + pgvector · Redis · Adminer & phpMyAdmin UIs |
 | **Sites** | one-command **WordPress**, **Laravel** or plain PHP — database (MySQL **or Postgres**), config, certificate included |
+| **Rust** | Cargo projects, **Laravel for Rust** and **WPRS** run as their own servers behind nginx, with HTTPS, rebuilt on save |
 | **Mail** | Mailpit — every `mail()` captured (SMTP plugins: see [Mail](#mail)) |
 | **Laravel** | managed `queue:work` and `schedule:work` workers per site |
 | **Webhooks** | Cloudflare quick tunnels — public URL, no account, hostname rewritten on the fly |
@@ -117,6 +118,7 @@ Then, per site:
 devstack new myblog                    # WordPress (default)
 devstack new myapp --type=laravel      # Laravel
 devstack new thing --type=plain        # empty PHP project
+devstack new svc --type=rust           # an axum server (see Rust sites)
 ```
 
 Every type gets a database and a **dedicated database user** — not root, so one site
@@ -127,6 +129,7 @@ cannot drop another's data — plus a certificate entry for its hostname.
 | `wordpress` | core downloaded and installed, `wp-config.php` with debug logging and `WP_ENVIRONMENT_TYPE=local`, pretty permalinks, and a generated admin password shown once |
 | `laravel` | `composer create-project`, `.env` wired to the database and `APP_URL`, migrations run |
 | `plain` | a `public/` docroot with a starter `index.php`, and the credentials in `README.md` |
+| `rust`, `laravel-rust`, `wprs` | see [Rust sites](#rust-sites) |
 
 The file holding a site's database password (`wp-config.php`, `.env` or `README.md`) is
 written mode `600`: nginx and php-fpm run as you, so no other account needs to read it.
@@ -388,6 +391,46 @@ the `tls` options in `config/reverb.php` to those two files. Also set
 network. PHP broadcasting to Reverb over https trusts the certificate only if the mkcert
 CA is in Homebrew's OpenSSL bundle — if broadcasts fail with cURL error 60, run
 `mkcert -install` again, then `brew postinstall ca-certificates`.
+
+## Rust sites
+
+A Rust site is its own HTTP server, not files for php-fpm. devstack gives it a port
+(from 4100 up), runs it as a launchd agent, and writes a vhost for `<site>.test` that
+proxies to that port — so it gets the same name, certificate and HTTPS as a PHP site.
+
+```bash
+devstack new svc --type=rust                  # Cargo + axum, rebuilt on every save
+devstack new shop --type=laravel-rust         # Laravel for Rust (beta), on Postgres
+devstack new blog --type=wprs                 # WPRS, WordPress rewritten in Rust
+devstack app svc                              # running? answering on its port?
+devstack logs svc                             # build and server output
+devstack app svc restart | off | on
+```
+
+| Type | Runs | Needs |
+|---|---|---|
+| `rust` | `watchexec -r -- cargo run`: a save in `src/` or `Cargo.toml` rebuilds and restarts it | Rust (`brew install rustup`); watchexec is installed on first use |
+| `laravel-rust` | `laravel dev`: the app, a queue worker and Vite, rebuilt on save | the Laravel CLI (`curl -fsSL https://laravel.com/install.sh \| sh`), Rust 1.99+, Node |
+| `wprs` | `wprs serve --config wprs.toml` | a `wprs` binary you built (see below) |
+
+Every type gets a database and its own user, as PHP sites do, with `DATABASE_URL` in
+`.env` (mode `600`). The `rust` starter does not connect to it; load `.env` with the
+`dotenvy` crate when your app needs it. Laravel for Rust defaults to Postgres; pass
+`--db=mysql` and devstack switches its Cargo feature to `database-mysql`.
+
+The agent gets `PORT` and `HOST=127.0.0.1` (the starter reads `PORT`),
+`SERVER_PORT`/`SERVER_HOST` (Laravel for Rust's names), and `APP_ENV=local` —
+Laravel for Rust runs as production when it is unset and then answers only
+`APP_URL`'s host. A folder you made yourself (a `Cargo.toml`, or a `wprs.toml`) is
+served with `devstack app <site> on`. While the app is down or still compiling, the
+page says so instead of a bare 502.
+
+- **Laravel for Rust behind HTTPS:** it builds `http://` URLs until it trusts the
+  proxy. Add `middleware.trust_proxies(["127.0.0.1"])` in `src/app.rs`. Its Vite dev
+  server is on `localhost:5173`; see [Vite and Reverb over HTTPS](#vite-and-reverb-over-https)
+  for the certificate settings (in `vite.config.ts`).
+- **Not tunnelled yet:** `devstack tunnel` serves PHP and static sites from their
+  docroot, and refuses app sites.
 
 ## Public tunnels for webhooks
 

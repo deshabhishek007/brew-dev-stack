@@ -353,12 +353,12 @@ function mail_count(): ?int
     return isset($d['total']) ? (int) $d['total'] : null;
 }
 
-/** Laravel workers this stack is running, by site. */
+/** Laravel workers and app servers (devstack app) this stack is running, by site. */
 function workers(): array
 {
     $out = [];
     foreach (explode("\n", (string) shell_exec("launchctl list 2>/dev/null")) as $line) {
-        if (preg_match('~dev\.brewdevstack\.(\S+)\.(queue|schedule)$~', $line, $m)) {
+        if (preg_match('~dev\.brewdevstack\.(\S+)\.(queue|schedule|app)$~', $line, $m)) {
             $out[$m[1]][] = $m[2];
         }
     }

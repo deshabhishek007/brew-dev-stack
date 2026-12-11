@@ -66,7 +66,7 @@ jobs:
       - name: Templates use only known placeholders, and all get replaced
         run: |
           # Keep in sync with the placeholders install.sh / devstack substitute.
-          known='BREW SITES TLD USER GROUP SECRET REPO'
+          known='BREW SITES TLD USER GROUP SECRET REPO SITE PORT'
           fail=0
           for t in config/*.template; do
             for p in $(grep -o '{{[A-Za-z0-9_]*}}' "$t" | sort -u | tr -d '{}'); do
@@ -78,7 +78,8 @@ jobs:
             out=$(sed -e 's|{{BREW}}|/opt/homebrew|g' -e 's|{{SITES}}|/home/u/sites|g' \
                       -e 's|{{TLD}}|test|g'  -e 's|{{USER}}|u|g' \
                       -e 's|{{GROUP}}|staff|g' \
-                      -e 's|{{SECRET}}|x|g' -e 's|{{REPO}}|/home/u/brew-dev-stack|g' "$t")
+                      -e 's|{{SECRET}}|x|g' -e 's|{{REPO}}|/home/u/brew-dev-stack|g' \
+                      -e 's|{{SITE}}|blog|g' -e 's|{{PORT}}|4100|g' "$t")
             if printf '%s' "$out" | grep -q '{{'; then
               echo "FAIL $t: unreplaced placeholder after rendering:"
               printf '%s' "$out" | grep -n '{{' | sed 's/^/    /'

@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.0 — unreleased
+
+### Rust sites
+- `devstack new <name> --type=rust|laravel-rust|wprs`: a Cargo + axum starter,
+  Laravel for Rust (beta) or WPRS, each with a database, `DATABASE_URL` in `.env`
+  and a certificate entry, like the PHP types.
+- `devstack app <site> [on|off|restart]`: runs an app site as a launchd agent on its
+  own port (4100 up) behind an nginx vhost for `<site>.TLD`, with HTTPS. `rust`
+  sites rebuild on save (watchexec); `laravel dev` watches by itself.
+- `list` shows `Rust`, `Laravel Rust` and `WPRS` with `app:<port>`; `logs <site>`
+  follows the app's output; `rm` stops the agent and removes its vhost;
+  `uninstall.sh` removes app vhosts; `tunnel` refuses app sites; the dashboard shows
+  the `app` agent next to queue and schedule workers.
+
+### CI
+- zizmor audits the workflows; checkouts no longer persist credentials.
+- ShellCheck is pinned (v0.12.0), and the seven `grep -q`/`-m` pipelines its new
+  SC2337 flagged no longer race under `pipefail`.
+
 ## 0.2.1 — 2026-11-30
 
 Fixes from a second round of lifecycle persona audits.
