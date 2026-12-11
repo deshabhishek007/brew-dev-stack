@@ -17,6 +17,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Selected by extension or shebang (see the script), so new scripts are
       # covered without editing this file.
@@ -120,6 +122,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: /bin/bash is 3.2
         run: |
@@ -174,3 +178,17 @@ jobs:
           fi
           [ ! -e "$tmp/sites" ] || { echo "FAIL: dry run created $tmp/sites"; exit 1; }
           echo "ok   dry run modified nothing"
+
+  # Security audit of these workflow files (https://docs.zizmor.sh). Fails on
+  # any finding; the token lets the online audits look up action advisories.
+  zizmor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: zizmor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: pipx run zizmor==1.33.1 .github/workflows/
