@@ -97,7 +97,7 @@ restore() {
 # --- services --------------------------------------------------------------
 # A running tunnel keeps a site public after the stack is gone.
 tunnel_pid="$(sed -n 3p "$BREW/var/run/devstack-tunnel" 2>/dev/null || true)"
-if [[ "$tunnel_pid" =~ ^[0-9]+$ ]] && ps -p "$tunnel_pid" -o comm= 2>/dev/null | grep -q cloudflared; then
+if [[ "$tunnel_pid" =~ ^[0-9]+$ ]] && [[ "$(ps -p "$tunnel_pid" -o comm= 2>/dev/null)" == *cloudflared* ]]; then
   kill "$tunnel_pid" 2>/dev/null && ok "stopped the running tunnel"
 fi
 MAP="$BREW/etc/nginx/php-versions.map"

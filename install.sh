@@ -282,7 +282,7 @@ if [[ "$WITH_MYSQL" == "1" ]]; then
   MYCNF="$BREW/etc/my.cnf"
   if [[ -f "$MYCNF" ]] && grep -q 'tuned for a local development machine' "$MYCNF"; then
     ok "mysql (already tuned — kept as is)"
-  elif [[ ! -f "$MYCNF" ]] || ! grep -vE '^[[:space:]]*(#.*|\[mysqld\]|(mysqlx-)?bind-address[[:space:]]*=[[:space:]]*127\.0\.0\.1)?[[:space:]]*$' "$MYCNF" | grep -q .; then
+  elif [[ ! -f "$MYCNF" ]] || ! grep -qvE '^[[:space:]]*(#.*|\[mysqld\]|(mysqlx-)?bind-address[[:space:]]*=[[:space:]]*127\.0\.0\.1)?[[:space:]]*$' "$MYCNF"; then
     # MariaDB has no X Protocol and refuses to start on the mysqlx line.
     tmp="$(mktemp)"
     if [[ "${EXISTING_MYSQL:-mysql}" == mariadb* ]]; then grep -v '^mysqlx' "$SCRIPT_DIR/config/my.cnf.template" > "$tmp"

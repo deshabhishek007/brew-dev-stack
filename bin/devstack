@@ -553,7 +553,7 @@ php_map_write() {  # php_map_write <site|default> <version>
   awk -v k="$key" '$1 != k' "$PHPMAP" > "$tmp"
   printf '%s %s;\n' "$key" "$sock" >> "$tmp"
   # default must exist and sort first for readability
-  awk '$1 == "default"' "$tmp" | grep -q . || printf 'default %s;\n' "$(php_sock "$PHP_VERSION")" >> "$tmp"
+  awk '$1 == "default" { f = 1 } END { exit !f }' "$tmp" || printf 'default %s;\n' "$(php_sock "$PHP_VERSION")" >> "$tmp"
   { awk '$1 == "default"' "$tmp"; awk '$1 != "default" && NF' "$tmp" | sort; } > "$PHPMAP"
   rm -f "$tmp"
 }
@@ -682,7 +682,7 @@ cmd_mysql_perf() {
     [[ -n "$live" ]] && echo "  running:    $live" || warn "MySQL not reachable — cannot read live value"
     local pid; pid="$(pgrep -x mysqld | head -1)"
     if [[ -n "$pid" ]] && command -v footprint >/dev/null 2>&1; then
-      echo "  memory:     $(footprint -p "$pid" 2>/dev/null | grep -m1 'phys_footprint:' | grep -oE '[0-9.]+ [KMG]B')"
+      echo "  memory:     $(grep -m1 'phys_footprint:' < <(footprint -p "$pid" 2>/dev/null) | grep -oE '[0-9.]+ [KMG]B')"
     fi
     echo
     echo "  ON  costs roughly 200 MB of pre-allocated memory, whether or not you query it."
@@ -722,7 +722,7 @@ cmd_mysql_perf() {
     ok "MySQL up (performance_schema = $(mysql_root -N -e "SHOW VARIABLES LIKE 'performance_schema'" 2>/dev/null | awk '{print $2}'))"
     local pid; pid="$(pgrep -x mysqld | head -1)"
     [[ -n "$pid" ]] && command -v footprint >/dev/null 2>&1 && \
-      echo "  memory: $(footprint -p "$pid" 2>/dev/null | grep -m1 'phys_footprint:' | grep -oE '[0-9.]+ [KMG]B')"
+      echo "  memory: $(grep -m1 'phys_footprint:' < <(footprint -p "$pid" 2>/dev/null) | grep -oE '[0-9.]+ [KMG]B')"
   else
     bad "MySQL did not come back — check $cnf and its backup"
   fi
@@ -939,7 +939,7 @@ cmd_new() {
     # Local Postgres trusts loopback connections, so the database is owned by
     # your macOS user with no password — there is nothing to generate or leak.
     dbuser="$USER"; dbpass=""
-    if psql -h 127.0.0.1 -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='$db'" 2>/dev/null | grep -q 1; then
+    if [[ "$(psql -h 127.0.0.1 -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='$db'" 2>/dev/null)" == 1 ]]; then
       bad "Database '$db' already exists. Drop it or choose another name."; rmdir "$dir" 2>/dev/null; exit 1
     fi
     info_step "postgres database $db"
@@ -2093,8 +2093,8 @@ cmd_install_pgvector() {
   ok "pgvector $(brew list --versions pgvector | awk '{print $2}')"
 
   # Never report success on file placement alone — prove the extension loads.
-  if psql -h 127.0.0.1 -d postgres -tAc \
-       "SELECT 1 FROM pg_available_extensions WHERE name='vector'" 2>/dev/null | grep -q 1; then
+  if [[ "$(psql -h 127.0.0.1 -d postgres -tAc \
+       "SELECT 1 FROM pg_available_extensions WHERE name='vector'" 2>/dev/null)" == 1 ]]; then
     ok "extension visible — enable per database with: CREATE EXTENSION vector;"
   else
     bad "postgres does not see the extension — is the server running the same major pgvector was built for?"

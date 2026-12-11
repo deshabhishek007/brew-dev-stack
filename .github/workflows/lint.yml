@@ -59,6 +59,9 @@ jobs:
           scandir: '.'
           additional_files: ${{ steps.files.outputs.shell }}
           severity: warning
+          # Pinned: "stable" picks up new checks unannounced (v0.12.0 added
+          # SC2337 and failed CI on unchanged code). Bump by hand.
+          version: v0.12.0
 
       - name: Templates use only known placeholders, and all get replaced
         run: |
